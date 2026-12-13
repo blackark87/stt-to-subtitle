@@ -1333,6 +1333,8 @@ tags
 !/Dockerfile.web
 !/Dockerfile.model-runtime
 !/compose.yaml
+!/compose.migrate.yaml
+!/compose.transcribers.yaml
 !/compose.runtime.yaml
 !/compose.gpu-monitoring.yaml
 !/Makefile
@@ -1346,6 +1348,7 @@ tags
 !/requirements-whisperx-cuda.txt
 !/requirements-test.txt
 !/.env.compose.example
+!/.env.transcribers.example
 !/.env.runtime.example
 !/.env.stt.example
 !/.github/
@@ -1363,6 +1366,11 @@ tags
 !/web/
 !/web/**
 !/service-split-plan.md
+!/docs/
+!/docs/workflow.md
+!/docs/configuration.md
+!/specs/
+!/specs/**
 
 # Local media, transcripts, and model data
 /media/

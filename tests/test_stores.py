@@ -550,6 +550,36 @@ class JobStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "invalid structured"):
                 store.update(job.id, state="attention")
 
+    def test_vram_waiting_is_a_reasoned_transcription_wait_state(self) -> None:
+        with TemporaryDirectory() as directory:
+            store = JobStore(Path(directory) / "jobs.sqlite3")
+            job = store.create(
+                job_id="guarded-job",
+                source_rel="movie.mkv",
+                force_overwrite=False,
+                options={"backend": "hybrid"},
+                operation="transcribe",
+                status="audio_ready",
+            )
+
+            lease_token = store.claim_for_dispatch(
+                job.id,
+                "audio_ready",
+                "vram_waiting",
+                lease_owner="backend-test",
+            )
+
+            waiting = store.get(job.id)
+            self.assertIsNotNone(lease_token)
+            self.assertEqual(waiting.status, "vram_waiting")
+            self.assertEqual(waiting.phase, "transcription")
+            self.assertEqual(waiting.state, "waiting")
+            self.assertEqual(waiting.reason_code, "vram_busy")
+            self.assertEqual(
+                store.transcription_runtime_counts(),
+                {"builtin": 1},
+            )
+
     def test_rebases_only_artifacts_under_the_previous_work_root(self) -> None:
         with TemporaryDirectory() as directory:
             store = JobStore(Path(directory) / "jobs.sqlite3")
@@ -1011,8 +1041,8 @@ class JobStoreTests(unittest.TestCase):
             self.assertEqual(
                 snapshot["database"]["migrations"],
                 {
-                    "applied_count": 19,
-                    "latest_sequence": 63,
+                    "applied_count": 23,
+                    "latest_sequence": 67,
                     "unsequenced_count": 0,
                 },
             )
@@ -2115,6 +2145,44 @@ class JobStoreTests(unittest.TestCase):
                 },
             )
 
+    def test_migrates_old_provider_constraint_without_reassigning_keys(self) -> None:
+        with TemporaryDirectory() as directory:
+            database_path = Path(directory) / "jobs.sqlite3"
+            store = JobStore(database_path)
+            job = store.create(
+                job_id="old", source_rel="movie.mkv", force_overwrite=False,
+                operation="draft_translate", options={"external_model": {"provider": "retired"}},
+            )
+            with sqlite3.connect(database_path) as connection:
+                connection.executescript("""
+                    DELETE FROM schema_migrations WHERE sequence >= 66;
+                    DROP TABLE external_model_profiles;
+                    CREATE TABLE external_model_profiles (
+                        provider TEXT PRIMARY KEY CHECK (provider IN ('openrouter', 'retired')),
+                        base_url TEXT, credential TEXT, region TEXT, selected_model TEXT,
+                        models_json TEXT, status TEXT, message TEXT, checked_at REAL, updated_at REAL
+                    );
+                    INSERT INTO external_model_profiles VALUES
+                        ('openrouter', 'https://openrouter.ai/api/v1', 'keep', '', 'm', '["m"]', 'ready', NULL, 1, 1),
+                        ('retired', '', 'do-not-reuse', '', '', '[]', 'failed', NULL, 1, 1);
+                    CREATE TABLE subscription_model_auth (provider TEXT);
+                """)
+            migrated = JobStore(database_path)
+            self.assertEqual(migrated.get(job.id), job)
+            self.assertEqual(migrated.get_external_model_profile("openrouter")["credential"], "keep")
+            self.assertIsNone(migrated.get_external_model_profile("retired"))
+            self.assertIsNone(migrated.get_external_model_profile("venice"))
+            migrated.save_external_model_profile(
+                provider="venice", base_url="https://api.venice.ai/api/v1", credential="new",
+                region="", selected_model="",
+            )
+            self.assertEqual(JobStore(database_path).get_external_model_profile("venice")["credential"], "new")
+            with sqlite3.connect(database_path) as connection:
+                self.assertIsNone(connection.execute(
+                    "SELECT name FROM sqlite_master WHERE name='subscription_model_auth'"
+                ).fetchone())
+                self.assertEqual(connection.execute("PRAGMA quick_check").fetchone()[0], "ok")
+
     def test_persists_external_model_profiles_and_independent_phases(
         self,
     ) -> None:
@@ -2139,23 +2207,23 @@ class JobStoreTests(unittest.TestCase):
                 self.assertEqual(job.state, "waiting")
 
             store.save_external_model_profile(
-                provider="nvidia_build",
-                base_url="https://integrate.api.nvidia.com/v1",
+                provider="venice",
+                base_url="https://api.venice.ai/api/v1",
                 credential="secret-value",
                 region="",
-                selected_model="nvidia/model",
-                models=["nvidia/model"],
+                selected_model="venice-model",
+                models=["venice-model"],
                 status="ready",
                 message="ok",
                 checked_at=123.0,
             )
 
             profile = JobStore(database_path).get_external_model_profile(
-                "nvidia_build"
+                "venice"
             )
             self.assertEqual(profile["credential"], "secret-value")
-            self.assertEqual(profile["models"], ["nvidia/model"])
-            self.assertEqual(profile["selected_model"], "nvidia/model")
+            self.assertEqual(profile["models"], ["venice-model"])
+            self.assertEqual(profile["selected_model"], "venice-model")
 
     def test_versions_and_updates_subtitle_validation(self) -> None:
         with TemporaryDirectory() as directory:

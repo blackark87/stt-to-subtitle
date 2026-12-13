@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 import logging
@@ -17,6 +17,7 @@ from uuid import uuid4
 
 from .artifact_retention import ArtifactReference
 from .db_migrations import Migration, execute_sql_statements, run_migrations
+from .external_models import EXTERNAL_MODEL_DEFAULT_URLS
 from .path_display import (
     PathDisplayRule,
     normalize_path_display_patterns,
@@ -43,6 +44,7 @@ STOPPABLE_STATUSES = {
     "queued",
     "extracting",
     "audio_ready",
+    "vram_waiting",
     "transcription_running",
     "transcribed",
     "translation_running",
@@ -53,12 +55,14 @@ TRANSLATION_PAUSABLE_STATUSES = {
     "queued",
     "extracting",
     "audio_ready",
+    "vram_waiting",
     "transcription_running",
     "transcribed",
     "translation_running",
 }
 RUNNING_JOB_STATUSES = {
     "extracting",
+    "vram_waiting",
     "transcription_running",
     "translation_running",
     "rendering",
@@ -76,6 +80,7 @@ JOB_STATUSES = {
     "queued",
     "extracting",
     "audio_ready",
+    "vram_waiting",
     "transcription_running",
     "transcribed",
     "translation_running",
@@ -334,6 +339,13 @@ class PipelineJob:
             if name:
                 return name
         return "JAV (기존 작업)"
+
+
+@dataclass
+class MediaJobHistory:
+    jobs: list[PipelineJob] = field(default_factory=list)
+    publication_job_id: str | None = None
+    has_newer_generation: bool = False
 
 
 class JobStore:
@@ -777,25 +789,6 @@ class JobStore:
                     updated_at REAL NOT NULL
                 );
 
-                CREATE TABLE IF NOT EXISTS external_model_profiles (
-                    provider TEXT PRIMARY KEY,
-                    base_url TEXT NOT NULL,
-                    credential TEXT NOT NULL,
-                    region TEXT NOT NULL DEFAULT '',
-                    selected_model TEXT NOT NULL DEFAULT '',
-                    models_json TEXT NOT NULL DEFAULT '[]',
-                    status TEXT NOT NULL DEFAULT 'unchecked',
-                    message TEXT,
-                    checked_at REAL,
-                    updated_at REAL NOT NULL,
-                    CHECK (provider IN (
-                        'openrouter', 'bedrock', 'nvidia_build'
-                    )),
-                    CHECK (status IN (
-                        'unchecked', 'checking', 'ready', 'failed'
-                    ))
-                );
-
                 CREATE TABLE IF NOT EXISTS prompt_categories (
                     id TEXT PRIMARY KEY,
                     name TEXT NOT NULL COLLATE NOCASE UNIQUE,
@@ -1049,6 +1042,8 @@ class JobStore:
 
                 CREATE INDEX IF NOT EXISTS jobs_status_idx
                     ON jobs(status, created_at);
+                CREATE INDEX IF NOT EXISTS jobs_source_idx
+                    ON jobs(source_rel);
                 CREATE INDEX IF NOT EXISTS job_events_job_idx
                     ON job_events(job_id, id);
                 CREATE INDEX IF NOT EXISTS subtitle_validations_job_idx
@@ -1077,6 +1072,7 @@ class JobStore:
                     ON subtitle_generations(job_id, generation_number DESC);
                 """
             )
+            self._create_external_model_profiles(connection)
             self._run_schema_migrations(connection)
             now = time.time()
             connection.executemany(
@@ -1494,7 +1490,107 @@ class JobStore:
                     "builtin_transcriber_resource_group_v1",
                     self._migrate_builtin_transcriber_resource_group,
                 ),
+                Migration(
+                    64,
+                    "vram_waiting_state_v1",
+                    self._migrate_vram_waiting_state,
+                ),
+                Migration(
+                    65,
+                    "subscription_model_auth_v1",
+                    self._retire_legacy_validators,
+                ),
+                Migration(
+                    66,
+                    "external_api_key_profiles_v2",
+                    self._migrate_external_api_key_profiles,
+                ),
+                Migration(
+                    67,
+                    "openrouter_routing_v1",
+                    self._migrate_openrouter_routing,
+                ),
             ),
+        )
+
+    @staticmethod
+    def _create_external_model_profiles(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS external_model_profiles (
+                provider TEXT PRIMARY KEY CHECK (provider IN ('openrouter', 'venice')),
+                base_url TEXT NOT NULL,
+                credential TEXT NOT NULL,
+                region TEXT NOT NULL DEFAULT '',
+                selected_model TEXT NOT NULL DEFAULT '',
+                models_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'unchecked' CHECK (
+                    status IN ('unchecked', 'checking', 'ready', 'failed')
+                ),
+                message TEXT,
+                checked_at REAL,
+                updated_at REAL NOT NULL
+            )
+            """
+        )
+
+    @classmethod
+    def _migrate_external_api_key_profiles(cls, connection: sqlite3.Connection) -> None:
+        # Rebuild the SQLite CHECK constraint without relabelling any credentials.
+        connection.execute("ALTER TABLE external_model_profiles RENAME TO legacy_model_profiles")
+        cls._create_external_model_profiles(connection)
+        connection.execute(
+            """
+            INSERT INTO external_model_profiles (
+                provider, base_url, credential, region, selected_model,
+                models_json, status, message, checked_at, updated_at
+            )
+            SELECT provider, base_url, credential, region, selected_model,
+                   models_json, status, message, checked_at, updated_at
+            FROM legacy_model_profiles WHERE provider IN ('openrouter', 'venice')
+            """
+        )
+        connection.execute("DROP TABLE legacy_model_profiles")
+        connection.execute("DROP TABLE IF EXISTS subscription_model_auth")
+
+    @staticmethod
+    def _migrate_openrouter_routing(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "ALTER TABLE external_model_profiles ADD COLUMN upstream_provider TEXT"
+        )
+        connection.execute(
+            "ALTER TABLE external_model_profiles ADD COLUMN zdr INTEGER NOT NULL "
+            "DEFAULT 0 CHECK (zdr IN (0, 1))"
+        )
+
+    @staticmethod
+    def _retire_legacy_validators(connection: sqlite3.Connection) -> None:
+        connection.execute(
+            "DELETE FROM external_model_profiles "
+            "WHERE provider = 'bedrock'"
+        )
+        connection.execute(
+            """
+            UPDATE subtitle_validator_settings
+            SET provider = 'openai_compatible', base_url = '', token = '',
+                model = '', region = '', updated_at = ?
+            WHERE provider IN ('openrouter', 'bedrock')
+            """,
+            (time.time(),),
+        )
+
+    @staticmethod
+    def _migrate_vram_waiting_state(
+        connection: sqlite3.Connection,
+    ) -> None:
+        execute_sql_statements(
+            connection,
+            """
+            DROP TRIGGER IF EXISTS jobs_domain_insert_guard;
+            DROP TRIGGER IF EXISTS jobs_domain_update_guard;
+            DROP TRIGGER IF EXISTS jobs_projection_insert_guard;
+            DROP TRIGGER IF EXISTS jobs_projection_update_guard;
+            """,
         )
 
     @staticmethod
@@ -1685,24 +1781,6 @@ class JobStore:
             CREATE INDEX job_events_created_idx
                 ON job_events(created_at, id);
 
-            CREATE TABLE IF NOT EXISTS external_model_profiles (
-                provider TEXT PRIMARY KEY,
-                base_url TEXT NOT NULL,
-                credential TEXT NOT NULL,
-                region TEXT NOT NULL DEFAULT '',
-                selected_model TEXT NOT NULL DEFAULT '',
-                models_json TEXT NOT NULL DEFAULT '[]',
-                status TEXT NOT NULL DEFAULT 'unchecked',
-                message TEXT,
-                checked_at REAL,
-                updated_at REAL NOT NULL,
-                CHECK (provider IN (
-                    'openrouter', 'bedrock', 'nvidia_build'
-                )),
-                CHECK (status IN (
-                    'unchecked', 'checking', 'ready', 'failed'
-                ))
-            );
             INSERT OR IGNORE INTO external_model_profiles (
                 provider, base_url, credential, region, selected_model,
                 models_json, status, message, checked_at, updated_at
@@ -1711,7 +1789,7 @@ class JobStore:
                 provider, base_url, token, region, model, '[]',
                 'unchecked', NULL, NULL, updated_at
             FROM subtitle_validator_settings
-            WHERE id = 1 AND provider IN ('openrouter', 'bedrock');
+            WHERE id = 1 AND provider = 'openrouter';
             """,
         )
 
@@ -2235,7 +2313,7 @@ class JobStore:
                   'draft_translate', 'review_translate', 'external_review'
               )
               OR NEW.status NOT IN (
-                  'queued', 'extracting', 'audio_ready',
+                  'queued', 'extracting', 'audio_ready', 'vram_waiting',
                   'transcription_running', 'transcribed',
                   'translation_running', 'translated', 'rendering',
                   'audio_completed', 'transcription_completed',
@@ -2259,7 +2337,7 @@ class JobStore:
                       'external_model_unavailable',
                       'service_restarted', 'artifact_missing',
                       'model_output_invalid', 'invalid_input',
-                      'auth_required', 'resource_exhausted',
+                      'auth_required', 'resource_exhausted', 'vram_busy',
                       'transcription_processing_error', 'internal_error'
                   )
               )
@@ -2294,7 +2372,7 @@ class JobStore:
                   'draft_translate', 'review_translate', 'external_review'
               )
               OR NEW.status NOT IN (
-                  'queued', 'extracting', 'audio_ready',
+                  'queued', 'extracting', 'audio_ready', 'vram_waiting',
                   'transcription_running', 'transcribed',
                   'translation_running', 'translated', 'rendering',
                   'audio_completed', 'transcription_completed',
@@ -2318,7 +2396,7 @@ class JobStore:
                       'external_model_unavailable',
                       'service_restarted', 'artifact_missing',
                       'model_output_invalid', 'invalid_input',
-                      'auth_required', 'resource_exhausted',
+                      'auth_required', 'resource_exhausted', 'vram_busy',
                       'transcription_processing_error', 'internal_error'
                   )
               )
@@ -2356,6 +2434,9 @@ class JobStore:
                     AND NEW.state = 'running')
                 OR (NEW.status = 'audio_ready' AND NEW.phase = 'transcription'
                     AND NEW.state = 'waiting')
+                OR (NEW.status = 'vram_waiting'
+                    AND NEW.phase = 'transcription'
+                    AND NEW.state = 'waiting')
                 OR (NEW.status = 'transcription_running'
                     AND NEW.phase = 'transcription' AND NEW.state = 'running')
                 OR (NEW.status = 'transcribed' AND NEW.phase = 'translation'
@@ -2379,8 +2460,14 @@ class JobStore:
                   AND NEW.reason_code IS NOT 'user_stop')
               OR (NEW.state IN ('blocked', 'failed')
                   AND NEW.reason_code IS NULL)
-              OR (NEW.state IN ('waiting', 'running', 'paused', 'done')
+              OR (NEW.state IN ('running', 'paused', 'done')
                   AND NEW.reason_code IS NOT NULL)
+              OR (NEW.state = 'waiting' AND (
+                    (NEW.status = 'vram_waiting'
+                     AND NEW.reason_code IS NOT 'vram_busy')
+                    OR (NEW.status != 'vram_waiting'
+                        AND NEW.reason_code IS NOT NULL)
+                  ))
             BEGIN
                 SELECT RAISE(ABORT, 'inconsistent jobs status projection');
             END;
@@ -2404,6 +2491,9 @@ class JobStore:
                     AND NEW.state = 'running')
                 OR (NEW.status = 'audio_ready' AND NEW.phase = 'transcription'
                     AND NEW.state = 'waiting')
+                OR (NEW.status = 'vram_waiting'
+                    AND NEW.phase = 'transcription'
+                    AND NEW.state = 'waiting')
                 OR (NEW.status = 'transcription_running'
                     AND NEW.phase = 'transcription' AND NEW.state = 'running')
                 OR (NEW.status = 'transcribed' AND NEW.phase = 'translation'
@@ -2427,8 +2517,14 @@ class JobStore:
                   AND NEW.reason_code IS NOT 'user_stop')
               OR (NEW.state IN ('blocked', 'failed')
                   AND NEW.reason_code IS NULL)
-              OR (NEW.state IN ('waiting', 'running', 'paused', 'done')
+              OR (NEW.state IN ('running', 'paused', 'done')
                   AND NEW.reason_code IS NOT NULL)
+              OR (NEW.state = 'waiting' AND (
+                    (NEW.status = 'vram_waiting'
+                     AND NEW.reason_code IS NOT 'vram_busy')
+                    OR (NEW.status != 'vram_waiting'
+                        AND NEW.reason_code IS NOT NULL)
+                  ))
             BEGIN
                 SELECT RAISE(ABORT, 'inconsistent jobs status projection');
             END;
@@ -3654,7 +3750,7 @@ class JobStore:
                 SELECT COALESCE(stt_runtime_id, 'builtin') AS runtime_id,
                        COUNT(*) AS job_count
                 FROM jobs
-                WHERE status = 'transcription_running'
+                WHERE status IN ('vram_waiting', 'transcription_running')
                 GROUP BY COALESCE(stt_runtime_id, 'builtin')
                 """
             ).fetchall()
@@ -3668,7 +3764,7 @@ class JobStore:
             row = connection.execute(
                 """
                 SELECT 1 FROM jobs
-                WHERE status = 'transcription_running'
+                WHERE status IN ('vram_waiting', 'transcription_running')
                   AND COALESCE(stt_runtime_id, 'builtin') = ?
                 LIMIT 1
                 """,
@@ -3844,6 +3940,8 @@ class JobStore:
             "region": str(row["region"]),
             "selected_model": str(row["selected_model"]),
             "models": [str(model) for model in models if str(model).strip()],
+            "upstream_provider": row["upstream_provider"],
+            "zdr": bool(row["zdr"]),
             "status": str(row["status"]),
             "message": str(row["message"]) if row["message"] else None,
             "checked_at": (
@@ -3859,11 +3957,7 @@ class JobStore:
             rows = connection.execute(
                 """
                 SELECT * FROM external_model_profiles
-                ORDER BY CASE provider
-                    WHEN 'openrouter' THEN 1
-                    WHEN 'bedrock' THEN 2
-                    ELSE 3
-                END
+                ORDER BY provider
                 """
             ).fetchall()
         return [
@@ -3886,6 +3980,24 @@ class JobStore:
             else None
         )
 
+    def save_openrouter_routing(
+        self, *, model: str, upstream_provider: str | None, zdr: bool,
+    ) -> dict[str, Any]:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                UPDATE external_model_profiles
+                SET upstream_provider = ?, zdr = ?, updated_at = ?
+                WHERE provider = 'openrouter' AND status = 'ready'
+                  AND selected_model = ? AND credential != ''
+                RETURNING *
+                """,
+                (upstream_provider, int(zdr), time.time(), model),
+            ).fetchone()
+            if row is None:
+                raise ValueError("OpenRouter 모델이 변경됐습니다. 설정을 새로고침하세요.")
+            return self._external_model_profile_from_row(row)
+
     def save_external_model_profile(
         self,
         *,
@@ -3899,7 +4011,7 @@ class JobStore:
         message: str | None = None,
         checked_at: float | None = None,
     ) -> dict[str, Any]:
-        if provider not in {"openrouter", "bedrock", "nvidia_build"}:
+        if provider not in EXTERNAL_MODEL_DEFAULT_URLS:
             raise ValueError("unsupported external model provider")
         if status not in {"unchecked", "checking", "ready", "failed"}:
             raise ValueError("invalid external model status")
@@ -3920,6 +4032,8 @@ class JobStore:
                     base_url = excluded.base_url,
                     credential = excluded.credential,
                     region = excluded.region,
+                    upstream_provider = CASE WHEN selected_model = excluded.selected_model
+                        THEN upstream_provider ELSE NULL END,
                     selected_model = excluded.selected_model,
                     models_json = excluded.models_json,
                     status = excluded.status,
@@ -4293,7 +4407,8 @@ class JobStore:
         latest: dict[str, PipelineJob] = {}
         with self._connect() as connection:
             rows = connection.execute(
-                "SELECT * FROM jobs "
+                "SELECT * FROM jobs WHERE "
+                "json_type(options_json, '$.transcript_review_audio') IS NULL "
                 "ORDER BY status_updated_at DESC, created_at DESC"
             ).fetchall()
         for row in rows:
@@ -4302,12 +4417,58 @@ class JobStore:
                 latest.setdefault(job.source_rel, job)
         return latest
 
-    def latest_completed_subtitle_jobs(self) -> dict[str, PipelineJob]:
+    def latest_transcription_jobs_by_source(self) -> dict[str, PipelineJob]:
         latest: dict[str, PipelineJob] = {}
-        for job in self.list_jobs(limit=None):
-            if job.status == "completed" and (job.srt_path or job.ass_path):
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT * FROM jobs "
+                "WHERE operation IN ('transcribe', 'full') AND is_test = 0 "
+                "AND json_type(options_json, '$.transcript_review_audio') IS NULL "
+                "ORDER BY status_updated_at DESC, created_at DESC"
+            ).fetchall()
+        for row in rows:
+            job = self._from_row(row)
+            if job is not None:
                 latest.setdefault(job.source_rel, job)
         return latest
+
+    def media_job_history(
+        self, sources: Collection[str],
+    ) -> dict[str, MediaJobHistory]:
+        """Load jobs and publication pointers for the visible files in one read."""
+        histories = {source: MediaJobHistory() for source in sources}
+        if not histories:
+            return histories
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT j.*, p.job_id AS publication_job_id,
+                       EXISTS (
+                           SELECT 1 FROM subtitle_generations AS newer
+                           WHERE newer.job_id = published.job_id
+                             AND newer.generation_number > published.generation_number
+                       ) AS has_newer_generation
+                FROM jobs AS j
+                LEFT JOIN subtitle_publications AS p
+                  ON p.source_rel = j.source_rel AND p.job_id = j.id
+                LEFT JOIN subtitle_generations AS published
+                  ON published.id = p.subtitle_generation_id
+                WHERE j.source_rel IN (SELECT value FROM json_each(?))
+                  AND json_type(j.options_json, '$.transcript_review_audio') IS NULL
+                ORDER BY j.status_updated_at DESC, j.created_at DESC
+                """,
+                (json.dumps(list(histories)),),
+            )
+            for row in rows:
+                job = self._from_row(row)
+                if job is None:
+                    continue
+                history = histories[job.source_rel]
+                history.jobs.append(job)
+                if row["publication_job_id"]:
+                    history.publication_job_id = job.id
+                    history.has_newer_generation = bool(row["has_newer_generation"])
+        return histories
 
     def latest_audio_job(self, source_rel: str) -> PipelineJob | None:
         with self._connect() as connection:
@@ -4315,6 +4476,7 @@ class JobStore:
                 """
                 SELECT * FROM jobs
                 WHERE source_rel = ? AND status = 'audio_completed'
+                AND json_type(options_json, '$.transcript_review_audio') IS NULL
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,
@@ -4328,6 +4490,7 @@ class JobStore:
                 """
                 SELECT * FROM jobs
                 WHERE source_rel = ? AND transcript_path IS NOT NULL
+                AND json_type(options_json, '$.transcript_review_audio') IS NULL
                 ORDER BY updated_at DESC, created_at DESC
                 LIMIT 1
                 """,
@@ -4344,13 +4507,19 @@ class JobStore:
         return [str(row["id"]) for row in rows]
 
     def dispatchable_ids_with_status(self, status: str) -> list[str]:
+        priority_order = (
+            "CASE WHEN operation = 'transcribe' AND "
+            "json_type(options_json, '$.transcript_review_audio') = 'object' "
+            "THEN 0 ELSE 1 END, "
+            if status in {"queued", "audio_ready"} else ""
+        )
         with self._connect() as connection:
             now = time.time()
             rows = connection.execute(
                 "SELECT id FROM jobs "
                 "WHERE status = ? AND job_stop_requested = 0 "
                 "AND (lease_expires_at IS NULL OR lease_expires_at <= ?) "
-                "ORDER BY created_at",
+                f"ORDER BY {priority_order}created_at, id",
                 (status, now),
             ).fetchall()
         return [str(row["id"]) for row in rows]
@@ -4390,6 +4559,11 @@ class JobStore:
                 running_status,
                 projected.phase.value,
                 projected.state.value,
+                (
+                    projected.reason_code.value
+                    if projected.reason_code is not None
+                    else None
+                ),
                 lease_owner,
                 now + lease_seconds,
                 now,
@@ -4400,7 +4574,7 @@ class JobStore:
             parameters.extend((job_id, waiting_status, now))
             result = connection.execute(
                 "UPDATE jobs SET status = ?, phase = ?, state = ?, "
-                "reason_code = NULL, blocked_stage = NULL, error = NULL, "
+                "reason_code = ?, blocked_stage = NULL, error = NULL, "
                 "lease_owner = ?, lease_expires_at = ?, "
                 "lease_token = lease_token + 1, "
                 "status_updated_at = ?, updated_at = ?"
@@ -4513,7 +4687,7 @@ class JobStore:
                 WHERE id = ? AND lease_owner = ?
                   AND lease_expires_at > ?
                   AND status IN (
-                      'extracting', 'transcription_running',
+                      'extracting', 'vram_waiting', 'transcription_running',
                       'translation_running', 'rendering'
                   )
                   {token_condition}
@@ -4740,6 +4914,7 @@ class JobStore:
         translation_pause_requested: bool = False,
         lease_owner: str | None = None,
         lease_token: int | None = None,
+        expected_transcript_path: str | None = None,
     ) -> bool:
         if origin not in {"automatic", "manual", "imported"}:
             raise ValueError("invalid transcript revision origin")
@@ -4747,6 +4922,20 @@ class JobStore:
             raise ValueError("lease owner and token must be provided together")
         now = time.time()
         with self._connect() as connection:
+            if expected_transcript_path is not None:
+                connection.execute("BEGIN IMMEDIATE")
+                current = connection.execute(
+                    "SELECT transcript_path, operation, status FROM jobs WHERE id = ?",
+                    (job_id,),
+                ).fetchone()
+                if (
+                    current is None or current["transcript_path"] != expected_transcript_path
+                    or not (
+                        (current["operation"] == "transcribe" and current["status"] == "transcription_completed")
+                        or (current["operation"] == "full" and current["status"] in {"transcribed", "translation_paused"})
+                    )
+                ):
+                    return False
             job = connection.execute(
                 "SELECT operation FROM jobs WHERE id = ?",
                 (job_id,),
@@ -6067,9 +6256,7 @@ class JobStore:
                 FROM subtitle_generations AS generation
                 JOIN jobs AS job ON job.id = generation.job_id
                 WHERE job.status = 'rendering'
-                  AND job.operation NOT IN (
-                      'draft_translate', 'external_review'
-                  )
+                  AND job.operation != 'external_review'
                   AND (
                       job.lease_expires_at IS NULL
                       OR job.lease_expires_at <= ?
@@ -6208,6 +6395,22 @@ class JobStore:
                 )
                 if owned.rowcount != 1:
                     raise WorkerLeaseLost("worker lease was superseded")
+            # The shared sidecars will now refer to another job. Keep the
+            # previous job's validation and downloads tied to its own files.
+            connection.execute(
+                """
+                UPDATE jobs
+                SET srt_path = previous.srt_artifact_path,
+                    ass_path = previous.ass_artifact_path
+                FROM subtitle_publications AS publication
+                JOIN subtitle_generations AS previous
+                  ON previous.id = publication.subtitle_generation_id
+                WHERE publication.source_rel = ?
+                  AND jobs.id = publication.job_id AND jobs.id != ?
+                  AND jobs.srt_path = ? AND jobs.ass_path = ?
+                """,
+                (source_rel, job_id, srt_path, ass_path),
+            )
             connection.execute(
                 """
                 INSERT INTO subtitle_publications (
@@ -7078,12 +7281,12 @@ class JobStore:
             ).fetchall()
             translation_pass_rows = connection.execute(
                 """
-                SELECT payload_json
-                FROM job_events
-                WHERE event_code = 'translation.pass.measured'
-                  AND created_at >= ?
-                  AND created_at < ?
-                ORDER BY created_at, id
+                SELECT e.payload_json, j.operation
+                FROM job_events AS e JOIN jobs AS j ON j.id = e.job_id
+                WHERE e.event_code = 'translation.pass.measured'
+                  AND e.created_at >= ?
+                  AND e.created_at < ?
+                ORDER BY e.created_at, e.id
                 """,
                 (resolved_start, resolved_end),
             ).fetchall()
@@ -7251,7 +7454,11 @@ class JobStore:
         for row in translation_pass_rows:
             try:
                 payload = json.loads(str(row["payload_json"]))
-                pass_name = str(payload["pass"])
+                # Earlier releases labelled external reviews as second passes.
+                pass_name = (
+                    "external_review" if row["operation"] == "external_review"
+                    else str(payload["pass"])
+                )
                 outcome = str(payload["outcome"])
                 duration_bucket = int(
                     payload["media_duration_bucket_minutes"]
@@ -7266,7 +7473,7 @@ class JobStore:
                 )
                 request_count = max(0, int(payload["request_count"]))
                 media_duration = float(payload["media_duration_seconds"])
-                if pass_name not in {"draft", "review"}:
+                if pass_name not in {"draft", "review", "external_review"}:
                     raise ValueError("invalid translation pass")
             except (
                 KeyError,

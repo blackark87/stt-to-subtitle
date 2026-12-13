@@ -11,14 +11,17 @@ import logging
 import math
 from pathlib import Path
 import re
+import requests
 import sqlite3
 import threading
 import time
 from typing import Any, Callable, Mapping, Sequence
+from urllib.parse import urlsplit
 from uuid import uuid4
 import wave
 
 from .artifact_retention import (
+    ArtifactReference,
     audit_artifacts,
     cleanup_orphan_artifacts,
 )
@@ -30,6 +33,7 @@ from .contracts import (
     validate_transcript,
     validate_translation_items,
 )
+from .external_models import EXTERNAL_MODEL_DEFAULT_URLS
 from .files import (
     copy_files_atomic,
     exclusive_file_lock,
@@ -83,8 +87,15 @@ from .job_store import (
     media_duration_bucket_minutes,
 )
 from .job_state import JobReason, JobState
+from .ollama_vram_guard import (
+    BackendOllamaVRAMGuard,
+    OllamaVRAMBusy,
+    OllamaVRAMConflict,
+    OllamaVRAMGuardCancelled,
+    OllamaVRAMGuardError,
+    OllamaVRAMLease,
+)
 from .service_clients import (
-    EXTERNAL_MODEL_DEFAULT_URLS,
     ExternalStructuredCompletionClient,
     ExternalServiceError,
     OpenAICompatibleClient,
@@ -94,8 +105,9 @@ from .service_clients import (
     SubtitleValidationClient,
     TranslationDeferred,
     TranslationPaused,
-    external_review_client,
+    external_translation_client,
     list_external_models,
+    list_openrouter_providers,
 )
 from .subtitle import write_styled_subtitles_atomic
 from .subtitle_validation import build_subtitle_validator_payload
@@ -108,26 +120,34 @@ from .translation_prompt import (
 )
 from .translation_routing import (
     BackendTranslationRouting,
+    STTBarrierCancelled,
     TranslationRoutingDefaults,
 )
+from .transcript_review_tasks import TranscriptReviewTasks
+from .transcript_review import AUTOMATIC_REVIEW_OPTION
 
 LOGGER = logging.getLogger(__name__)
+
+
 MAX_EDITABLE_JSON_BYTES = 20 * 1024 * 1024
 DEFAULT_ARTIFACT_CLEANUP_AGE_DAYS = 7
 WAITING_STAGE_BY_STATUS = {
     "queued": "audio extraction",
     "audio_ready": "transcription",
+    "vram_waiting": "transcription",
     "transcribed": "translation",
     "translated": "render",
 }
 RUNNING_STATUSES = {
     "extracting",
+    "vram_waiting",
     "transcription_running",
     "translation_running",
     "rendering",
 }
 RUNNING_STAGE_BY_STATUS = {
     "extracting": "extraction",
+    "vram_waiting": "transcription",
     "transcription_running": "transcription",
     "translation_running": "translation",
     "rendering": "render",
@@ -223,12 +243,30 @@ TRANSLATION_OPERATIONS = {
     "review_translate",
     "external_review",
 }
-LOCAL_TRANSLATION_OPERATIONS = {
-    "translate",
-    "full",
-    "draft_translate",
-    "review_translate",
-}
+PHASE_TRANSLATION_OPERATIONS = {"draft_translate", "review_translate"}
+
+
+def _uses_external_model(job: PipelineJob) -> bool:
+    """A provider selects the inference route, independently of the task."""
+    return job.operation == "external_review" or (
+        job.operation in PHASE_TRANSLATION_OPERATIONS
+        and job.options.get("external_model") is not None
+    )
+
+
+def _translation_options(job: PipelineJob, *, new_stage: bool = False) -> dict[str, Any]:
+    """Retain model settings on retry, never inherit them from a prior stage."""
+    options = dict(job.options)
+    if new_stage or not _uses_external_model(job):
+        options.pop("external_model", None)
+        options.pop("external_translation_batch", None)
+    if new_stage or job.operation != "external_review":
+        options.pop("replace_subtitles_after_review", None)
+    if new_stage or job.operation in PHASE_TRANSLATION_OPERATIONS or job.operation == "external_review":
+        options.pop(AUTOMATIC_REVIEW_OPTION, None)
+    return options
+
+
 def wav_duration_seconds(path: Path) -> float | None:
     """Read the exact duration represented by an extracted PCM WAV header."""
     try:
@@ -332,6 +370,25 @@ def _operation_is_completed(
     return latest.status == "completed"
 
 
+def _operation_registration_blocker(
+    latest: PipelineJob | None,
+    operation: str,
+    *,
+    has_subtitle: bool,
+    force_overwrite: bool,
+) -> str | None:
+    """Explain why a source cannot start the requested operation."""
+    if latest is not None and latest.status not in SUCCESS_STATUSES:
+        return "existing_job"
+    if force_overwrite:
+        return None
+    if has_subtitle:
+        return "output_exists"
+    if _operation_is_completed(latest, operation, has_subtitle=False):
+        return "completed"
+    return None
+
+
 class SubtitleOrchestrator:
     """Advance persisted jobs while keeping each remote resource independent."""
 
@@ -423,6 +480,14 @@ class SubtitleOrchestrator:
             ),
             resource_groups=self._resource_groups,
         )
+        guard_settings = settings.ollama_vram_guard_settings
+        self._ollama_vram_guard = (
+            BackendOllamaVRAMGuard(guard_settings)
+            if guard_settings.enabled
+            else None
+        )
+        self._ollama_vram_leases: dict[str, OllamaVRAMLease] = {}
+        self._ollama_vram_lease_lock = threading.RLock()
         self._remote_runtime: tuple[
             STTAPIClient | None,
             RemoteServerSettings,
@@ -477,8 +542,8 @@ class SubtitleOrchestrator:
         )
         if initial_servers.stt_is_complete:
             self._runtime_health[BUILTIN_RUNTIME_ID] = {
-                "status": self._stt_gate_state,
-                "message": self._stt_gate_message,
+                "status": "unknown",
+                "message": None,
                 "readiness": None,
                 "checked_at": None,
             }
@@ -515,14 +580,24 @@ class SubtitleOrchestrator:
             thread_name_prefix="runtime-probe",
         )
         self._translation_executor = ThreadPoolExecutor(
-            # Draft and review use separate job lanes but share host locks.
-            # External validation has its own lane and no local GPU lock.
-            max_workers=3,
+            # Eight local jobs per stage plus external draft, review and comparison.
+            max_workers=19,
             thread_name_prefix="pipeline-translation",
         )
+        self._translation_assignments: dict[str, tuple[str, str, int]] = {}
+        self._translation_assignment_lock = threading.RLock()
+        self._translation_probe_after: dict[tuple[str, str], float] = {}
         self._prompt_improvement_executor = ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix="prompt-improvement",
+        )
+        self.transcript_reviews = TranscriptReviewTasks(
+            jobs_dir=settings.jobs_dir, store=self.store,
+            client_factory=self._external_generation_client,
+            sanitize_error=self.sanitize_external_error,
+            create_audio_job=self._create_transcript_review_audio_job,
+            stop_event=self._stop_event,
+            settings_path=settings.state_dir / "transcript-review-settings.json",
         )
 
     @property
@@ -556,6 +631,57 @@ class SubtitleOrchestrator:
             return True
         return counts.get(BUILTIN_RUNTIME_ID, 0) > 0
 
+    def _uses_ollama_vram_guard(self, job: PipelineJob) -> bool:
+        guard = self._ollama_vram_guard
+        return guard is not None and guard.protects_backend(
+            str(job.options.get("backend", ""))
+        )
+
+    def _register_ollama_vram_lease(
+        self,
+        job_id: str,
+        lease: OllamaVRAMLease,
+    ) -> None:
+        with self._ollama_vram_lease_lock:
+            self._ollama_vram_leases[job_id] = lease
+
+    def _release_ollama_vram_lease(self, job_id: str) -> None:
+        with self._ollama_vram_lease_lock:
+            lease = self._ollama_vram_leases.pop(job_id, None)
+        if lease is not None:
+            lease.close()
+
+    def _raise_if_ollama_vram_conflict(self, job_id: str) -> None:
+        with self._ollama_vram_lease_lock:
+            lease = self._ollama_vram_leases.get(job_id)
+        if lease is not None:
+            lease.raise_if_violated()
+
+    def _ollama_vram_stop_requested(self, job_id: str) -> bool:
+        with self._ollama_vram_lease_lock:
+            lease = self._ollama_vram_leases.get(job_id)
+        return bool(lease is not None and lease.violated)
+
+    def _cancel_guarded_transcription(
+        self,
+        job_id: str,
+        message: str,
+    ) -> None:
+        job = self.store.get(job_id)
+        if job is None or not job.stt_job_id:
+            return
+        stt_client = self._stt_client_for_job(job)
+        if stt_client is None:
+            return
+        try:
+            stt_client.cancel_job(job.stt_job_id)
+        except ExternalServiceError:
+            LOGGER.exception(
+                "failed to cancel guarded transcription %s after conflict: %s",
+                job_id,
+                message,
+            )
+
     def remote_servers_view(self) -> dict[str, Any]:
         servers = self.remote_servers
         with self._stt_gate_lock:
@@ -576,8 +702,10 @@ class SubtitleOrchestrator:
 
     def _refresh_resource_group_limits(self) -> None:
         capacities: dict[str, int] = {}
+        exclusive_capacities: dict[str, int] = {}
+        runtime_entries = self._runtime_definitions()
         entries = [
-            *self._runtime_definitions(),
+            *runtime_entries,
             *(
                 server
                 for group in self._translation_routing.groups()
@@ -585,13 +713,28 @@ class SubtitleOrchestrator:
             ),
         ]
         for entry in entries:
+            if not entry.get("enabled", True):
+                continue
             group_id = str(entry.get("resource_group_id", "local-gpu"))
-            capacity = max(1, int(entry.get("capacity", 1)))
-            capacities[group_id] = min(
+            capacity = max(1, int(entry.get("capacity", 1))) * max(
+                1, int(entry.get("workers_per_job", 1))
+            )
+            capacities[group_id] = max(
                 capacity,
                 capacities.get(group_id, capacity),
             )
-        self._resource_groups.configure(capacities)
+        for runtime in runtime_entries:
+            if not runtime.get("enabled", True):
+                continue
+            group_id = str(runtime.get("resource_group_id", "local-gpu"))
+            capacity = max(1, int(runtime.get("capacity", 1)))
+            exclusive_capacities[group_id] = min(
+                capacity,
+                exclusive_capacities.get(group_id, capacity),
+            )
+        self._resource_groups.configure(
+            capacities, exclusive_capacities=exclusive_capacities
+        )
 
     def update_translation_server_model(
         self,
@@ -657,6 +800,7 @@ class SubtitleOrchestrator:
             endpoint_id,
             payload,
         )
+        self._refresh_resource_group_limits()
         self._refresh_translation_circuit_from_routing()
         return result
 
@@ -1225,6 +1369,10 @@ class SubtitleOrchestrator:
             "provider": str(profile["provider"]),
             "base_url": str(profile["base_url"]),
             "credential_configured": bool(profile.get("credential")),
+            **({
+                "upstream_provider": profile.get("upstream_provider"),
+                "zdr": bool(profile.get("zdr")),
+            } if profile["provider"] == "openrouter" else {}),
             "region": str(profile["region"]),
             "selected_model": str(profile["selected_model"]),
             "models": list(profile.get("models", [])),
@@ -1261,8 +1409,13 @@ class SubtitleOrchestrator:
                     "updated_at": now,
                 }
             )
-            for provider in ("openrouter", "bedrock", "nvidia_build")
+            for provider in EXTERNAL_MODEL_DEFAULT_URLS
         ]
+
+    def _model_profile(self, provider: str) -> dict[str, Any] | None:
+        if provider in EXTERNAL_MODEL_DEFAULT_URLS:
+            return self.store.get_external_model_profile(provider)
+        return None
 
     def update_external_model_profile(
         self,
@@ -1278,26 +1431,15 @@ class SubtitleOrchestrator:
         stored_credential = (
             ""
             if clear_credential
-            else credential
+            else credential.strip()
             if credential is not None
             else str(current.get("credential", ""))
         )
-        normalized_base_url = (
-            ""
-            if provider == "bedrock"
-            else default_url
-            if provider == "openrouter"
-            else normalize_server_url(
-                base_url.strip() or default_url,
-                "EXTERNAL_MODEL_BASE_URL",
-            )
-        )
-        normalized_region = region.strip().lower() if provider == "bedrock" else ""
         profile = self.store.save_external_model_profile(
             provider=provider,
-            base_url=normalized_base_url,
+            base_url=default_url,
             credential=stored_credential,
-            region=normalized_region,
+            region="",
             selected_model=str(current.get("selected_model", "")),
             models=current.get("models", ()),
             status="unchecked",
@@ -1309,6 +1451,8 @@ class SubtitleOrchestrator:
         self,
         provider: str,
     ) -> dict[str, Any]:
+        if provider not in EXTERNAL_MODEL_DEFAULT_URLS:
+            raise ValueError("지원하지 않는 외부 모델 제공자입니다.")
         profile = self.store.get_external_model_profile(provider)
         if profile is None:
             raise ValueError("외부 모델 제공자 설정을 먼저 저장하세요.")
@@ -1359,6 +1503,8 @@ class SubtitleOrchestrator:
         provider: str,
         model: str,
     ) -> dict[str, Any]:
+        if provider not in EXTERNAL_MODEL_DEFAULT_URLS:
+            raise ValueError("지원하지 않는 외부 모델 제공자입니다.")
         profile = self.store.get_external_model_profile(provider)
         selected = model.strip()
         if profile is None or profile["status"] != "ready":
@@ -1713,12 +1859,12 @@ class SubtitleOrchestrator:
         provider: str,
         model: str,
     ) -> dict[str, Any]:
-        profile = self.store.get_external_model_profile(provider)
+        profile = self._model_profile(provider)
         selected_model = model.strip()
         if (
             profile is None
             or profile["status"] != "ready"
-            or not profile["credential"]
+            or not profile.get("credential")
             or not selected_model
             or selected_model not in profile["models"]
         ):
@@ -1727,16 +1873,55 @@ class SubtitleOrchestrator:
             )
         return profile
 
+    def openrouter_providers(self, model: str) -> list[dict[str, Any]]:
+        profile = self._external_generation_profile(provider="openrouter", model=model)
+        return list_openrouter_providers(
+            model.strip(), credential=profile["credential"],
+            request_observer=self.record_external_request,
+        )
+
+    def save_openrouter_routing(
+        self, *, model: str, upstream_provider: str | None, zdr: bool,
+    ) -> dict[str, Any]:
+        model = model.strip()
+        if upstream_provider:
+            choices = self.openrouter_providers(model)
+            endpoint = next((row for row in choices if row["tag"] == upstream_provider), None)
+            if not endpoint:
+                raise ValueError("선택한 모델의 제공 업체를 다시 확인하세요.")
+            if zdr and (endpoint["zdr"] is not True or endpoint["safety_retention"]):
+                raise ValueError("ZDR 지원이 확인된 제공 업체를 선택하거나 자동 배정을 사용하세요.")
+        saved = self.store.save_openrouter_routing(
+            model=model, upstream_provider=upstream_provider, zdr=zdr,
+        )
+        return self._external_model_public(saved)
+
+    @staticmethod
+    def _external_selection(
+        profile: Mapping[str, Any], model: str, upstream_provider: str | None = None,
+    ) -> dict[str, Any]:
+        selection: dict[str, Any] = {"provider": profile["provider"], "model": model.strip()}
+        if profile["provider"] == "openrouter":
+            if not upstream_provider and selection["model"] == profile.get("selected_model"):
+                upstream_provider = profile.get("upstream_provider")
+            if upstream_provider:
+                selection["upstream_provider"] = upstream_provider
+            if profile.get("zdr"):
+                selection["zdr"] = True
+        return selection
+
     def _external_generation_client(
         self,
         *,
         provider: str,
         model: str,
+        upstream_provider: str | None = None,
     ) -> ExternalStructuredCompletionClient:
         profile = self._external_generation_profile(
             provider=provider,
             model=model,
         )
+        selection = self._external_selection(profile, model, upstream_provider)
         return ExternalStructuredCompletionClient(
             provider=provider,
             base_url=str(profile["base_url"]),
@@ -1744,7 +1929,42 @@ class SubtitleOrchestrator:
             model=model,
             region=str(profile["region"]),
             request_observer=self.record_external_request,
+            upstream_provider=selection.get("upstream_provider"),
+            zdr=bool(selection.get("zdr")),
         )
+
+    def _create_transcript_review_audio_job(
+        self, source_job: PipelineJob, *, review_id: str, proposal: Mapping[str, Any],
+    ) -> PipelineJob:
+        if not self.transcription_server_configured:
+            raise ValueError("음성 재탐지를 위한 전사 서버 설정이 필요합니다.")
+        marker = {
+            "source_job_id": source_job.id, "review_id": review_id,
+            "proposal_id": proposal["id"],
+        }
+        for candidate in self.store.list_jobs(limit=None):
+            if candidate.options.get("transcript_review_audio") == marker and candidate.state not in {"failed", "blocked", "stopped"}:
+                return candidate
+        self.library.resolve_file(source_job.source_rel)
+        start = max(0.0, float(proposal["start"]) - 1.5)
+        end = float(proposal["end"]) + 1.5
+        if end - start > 60:
+            raise ValueError("음성 재탐지는 한 번에 60초 이내의 구간을 선택하세요.")
+        options = self._normalize_options({
+            **source_job.options, "start_seconds": start, "duration_seconds": end - start,
+        })
+        options["transcript_review_audio"] = marker
+        job = self.store.create(
+            job_id=uuid4().hex, source_rel=source_job.source_rel,
+            force_overwrite=False, is_test=source_job.is_test,
+            options=options, operation="transcribe",
+        )
+        self.store.add_event(
+            job.id, "info", "priority transcript review audio retranscription queued",
+            event_code="transcription.audio_review_queued", phase="transcription",
+            payload={**marker, "start_seconds": start, "duration_seconds": end - start},
+        )
+        return job
 
     def create_prompt_draft(
         self,
@@ -1928,6 +2148,21 @@ class SubtitleOrchestrator:
     def path_display_rules(self) -> tuple[PathDisplayRule, ...]:
         return self._path_display_rules
 
+    def _artifact_references(self) -> list[ArtifactReference]:
+        references = self.store.artifact_references()
+        # Review checkpoints live on disk and are needed by the translation gate.
+        owners = {ref.record_id for ref in references if ref.kind == "job.transcript_path"}
+        for folder in self.settings.jobs_dir.resolve().glob("*/transcript-reviews"):
+            job_id = folder.parent.name
+            if job_id not in owners or folder.parent.is_symlink() or folder.is_symlink():
+                continue
+            references.extend(
+                ArtifactReference(str(path), "transcript_review", job_id)
+                for path in folder.rglob("*")
+                if not path.is_symlink() and path.is_file()
+            )
+        return references
+
     def artifact_audit(
         self,
         *,
@@ -1935,7 +2170,7 @@ class SubtitleOrchestrator:
     ) -> dict[str, object]:
         audit = audit_artifacts(
             self.settings.jobs_dir,
-            self.store.artifact_references(),
+            self._artifact_references(),
             minimum_age_days=minimum_age_days,
         )
         self._record_artifact_audit(audit.to_view())
@@ -1949,7 +2184,7 @@ class SubtitleOrchestrator:
     ) -> dict[str, object]:
         audit = audit_artifacts(
             self.settings.jobs_dir,
-            self.store.artifact_references(),
+            self._artifact_references(),
             minimum_age_days=minimum_age_days,
         )
         self._record_artifact_audit(audit.to_view())
@@ -2246,9 +2481,11 @@ class SubtitleOrchestrator:
             )
         for view in self.runtime_endpoints_view():
             if (
-                not view["builtin"]
-                and view["enabled"]
-                and view["status"] == "unknown"
+                view["enabled"]
+                and (
+                    view["status"] == "unknown"
+                    or view["backends"] is None
+                )
             ):
                 self._runtime_probe_executor.submit(
                     self.probe_runtime_endpoint,
@@ -2266,6 +2503,7 @@ class SubtitleOrchestrator:
                     str(run["id"]),
                 )
         self._scheduler.start()
+        self.transcript_reviews.resume_pending(force=True)
 
     def _reconcile_interrupted_jobs(self) -> int:
         interrupted = self.store.recoverable_running_jobs(RUNNING_STATUSES)
@@ -2464,6 +2702,7 @@ class SubtitleOrchestrator:
         if grace_seconds < 0:
             raise ValueError("shutdown grace seconds cannot be negative")
         self._stop_event.set()
+        self.transcript_reviews.close()
         if self._scheduler.is_alive():
             self._scheduler.join(timeout=5)
         for executor in (
@@ -2523,36 +2762,75 @@ class SubtitleOrchestrator:
 
         latest_jobs = self.store.latest_jobs_by_source()
         selected: list[str] = []
-        skipped = 0
+        blockers = {
+            "completed": 0,
+            "existing_job": 0,
+            "output_exists": 0,
+        }
         for source_rel in candidates:
-            source = self.library.resolve_file(source_rel)
-            latest = latest_jobs.get(source_rel)
-            if latest is not None and latest.status not in SUCCESS_STATUSES:
-                skipped += 1
-                continue
-            has_subtitle = any(
-                path.exists()
-                for path in (
-                    source.with_name(f"{source.stem}.ko.srt"),
-                    source.with_name(f"{source.stem}.ko.ass"),
-                )
+            blocker = self.job_source_registration_blocker(
+                source_rel,
+                force_overwrite=force_overwrite,
+                operation=operation,
+                latest_jobs=latest_jobs,
             )
-            if (
-                _operation_is_completed(
-                    latest,
-                    operation,
-                    has_subtitle=has_subtitle,
-                )
-                and not force_overwrite
-            ):
-                skipped += 1
+            if blocker is not None:
+                blockers[blocker] += 1
                 continue
             selected.append(source_rel)
         if not selected:
+            if operation == "transcribe":
+                if blockers["existing_job"]:
+                    raise ValueError(
+                        "선택한 미디어에 진행 중이거나 재시도가 필요한 "
+                        "기존 작업이 있습니다. 미디어 카드의 작업 상태 "
+                        "링크에서 상세를 확인하세요."
+                    )
+                if blockers["output_exists"]:
+                    raise ValueError(
+                        "선택한 미디어에 이미 자막 파일이 있습니다. "
+                        "미디어 카드의 자막 상태를 확인하세요."
+                    )
+                if blockers["completed"]:
+                    raise ValueError(
+                        "선택한 미디어의 전사가 이미 완료되었습니다. "
+                        "미디어 카드의 '전사 완료' 링크에서 작업 상세를 "
+                        "확인하세요."
+                    )
             raise ValueError(
                 "선택한 범위에 새로 등록할 수 있는 미디어가 없습니다."
             )
-        return selected, skipped
+        return selected, sum(blockers.values())
+
+    def job_source_registration_blocker(
+        self,
+        source_rel: str,
+        *,
+        force_overwrite: bool,
+        operation: str,
+        latest_jobs: Mapping[str, PipelineJob] | None = None,
+    ) -> str | None:
+        """Return the registration blocker shared by the API and scheduler."""
+        source = self.library.resolve_file(source_rel)
+        jobs = (
+            self.store.latest_jobs_by_source()
+            if latest_jobs is None
+            else latest_jobs
+        )
+        latest = jobs.get(source_rel)
+        has_subtitle = any(
+            path.exists()
+            for path in (
+                source.with_name(f"{source.stem}.ko.srt"),
+                source.with_name(f"{source.stem}.ko.ass"),
+            )
+        )
+        return _operation_registration_blocker(
+            latest,
+            operation,
+            has_subtitle=has_subtitle,
+            force_overwrite=force_overwrite,
+        )
 
     def create_jobs(
         self,
@@ -2581,6 +2859,13 @@ class SubtitleOrchestrator:
             raise ValueError("한 번에 등록할 수 있는 파일 수를 초과했습니다.")
 
         normalized_options = self._normalize_options(options)
+        if operation in {"transcribe", "full"}:
+            review_settings = self.transcript_reviews.settings()
+            if review_settings["enabled"]:
+                normalized_options[AUTOMATIC_REVIEW_OPTION] = {
+                    key: value for key, value in review_settings.items() if key != "enabled"
+                }
+                normalized_options[AUTOMATIC_REVIEW_OPTION]["auto_apply_safe"] = True
         if operation in TRANSLATION_OPERATIONS:
             normalized_options[TRANSLATION_EXECUTION_MODE_OPTION] = (
                 "batch" if len(unique_source_rels) > 1 else "live"
@@ -2748,6 +3033,7 @@ class SubtitleOrchestrator:
                     )
                     continue
                 reusable_options = dict(reusable.options)
+                reusable_options.pop(AUTOMATIC_REVIEW_OPTION, None)
                 reusable_options[TRANSLATION_PROMPT_OPTION] = (
                     normalized_options[TRANSLATION_PROMPT_OPTION]
                 )
@@ -3155,15 +3441,18 @@ class SubtitleOrchestrator:
         input_translation_generation_id: str | None = None,
         comparison_translation_generation_id: str | None = None,
         comparison_translation_job_id: str | None = None,
-        external_model: Mapping[str, str] | None = None,
+        external_model: Mapping[str, Any] | None = None,
+        replace_subtitles: bool = False,
     ) -> PipelineJob:
+        if operation == "external_review" and external_model is None:
+            raise ValueError("외부 검토 모델을 선택하세요.")
         if not source_job.transcript_path:
             raise ValueError("입력 작업에 전사 결과가 없습니다.")
         source_transcript = Path(source_job.transcript_path)
         transcript_payload, segments, _transcript_job_id = (
             self._load_translation_transcript(source_transcript)
         )
-        options = dict(source_job.options)
+        options = _translation_options(source_job, new_stage=True)
         options[TRANSLATION_PROMPT_OPTION] = dict(prompt_snapshot)
         options[TRANSLATION_EXECUTION_MODE_OPTION] = execution_mode
         options["pipeline_parent_job_id"] = source_job.id
@@ -3180,11 +3469,22 @@ class SubtitleOrchestrator:
             comparison_translation_job_id
         )
         source_subtitles = self.store.list_subtitle_generations(source_job.id)
+        if operation == "review_translate" and not source_subtitles:
+            # Older draft-only jobs can predate the generation store.
+            legacy = self._capture_legacy_subtitle_generation(
+                source_job,
+                translation_generation_id=input_translation_generation_id,
+            )
+            if legacy and legacy["job_id"] == source_job.id:
+                source_subtitles = [legacy]
         options["input_subtitle_generation_id"] = (
             str(source_subtitles[-1]["id"]) if source_subtitles else None
         )
         if external_model is not None:
             options["external_model"] = dict(external_model)
+            options["external_translation_batch"] = self._new_external_translation_batch()
+        if operation == "external_review":
+            options["replace_subtitles_after_review"] = replace_subtitles
 
         created = self.store.create(
             job_id=uuid4().hex,
@@ -3259,19 +3559,32 @@ class SubtitleOrchestrator:
         *,
         prompt_category_id: str,
         stage: str,
+        provider: str | None = None,
+        model: str | None = None,
+        upstream_provider: str | None = None,
     ) -> list[PipelineJob]:
         """Create independent draft or review jobs from strict predecessors."""
 
         if stage not in {"draft", "review"}:
             raise ValueError("지원하지 않는 번역 단계입니다.")
-        if not self.translation_server_configured:
-            raise ValueError("번역 서버 설정이 필요합니다.")
+        external_model = None
+        if upstream_provider is not None and (
+            provider != "openrouter" or not model
+            or not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{0,127}", upstream_provider)
+        ):
+            raise ValueError("OpenRouter 번역 작업의 올바른 추론 제공자 slug를 지정하세요.")
+        if provider is not None or model is not None:
+            if not provider or not model:
+                raise ValueError("외부 모델 제공자와 모델을 함께 선택하세요.")
+            profile = self._external_generation_profile(provider=provider, model=model)
+            external_model = self._external_selection(profile, model, upstream_provider)
         selected_ids = list(dict.fromkeys(value for value in job_ids if value))
         if not selected_ids:
             raise ValueError("처리할 이전 단계 작업을 하나 이상 선택하세요.")
         execution_mode = "batch" if len(selected_ids) > 1 else "live"
         mode = "draft_only" if stage == "draft" else "review_existing"
-        self._require_translation_mode_routes(mode, execution_mode)
+        if external_model is None:
+            self._require_translation_mode_routes(mode, execution_mode)
         base_prompt = self._prompt_snapshot(prompt_category_id)
         prepared: list[tuple[PipelineJob, str | None]] = []
         for job_id in selected_ids:
@@ -3284,6 +3597,7 @@ class SubtitleOrchestrator:
                     source_job.operation != "transcribe"
                     or source_job.status != "transcription_completed"
                     or not source_job.transcript_path
+                    or isinstance(source_job.options.get("transcript_review_audio"), Mapping)
                 ):
                     raise ValueError(
                         f"{source_job.source_rel}: 완료된 전사 작업만 "
@@ -3354,6 +3668,11 @@ class SubtitleOrchestrator:
                             or ""
                         )
                         == str(source_generation_id or "")
+                        and (
+                            stage != "draft"
+                            or str(candidate.options.get("input_transcript_revision_id") or "")
+                            == str(source_job.transcript_revision_id or "")
+                        )
                     ),
                     None,
                 )
@@ -3378,6 +3697,7 @@ class SubtitleOrchestrator:
                     prompt_snapshot=prompt_snapshot,
                     execution_mode=execution_mode,
                     input_translation_generation_id=source_generation_id,
+                    external_model=external_model,
                 )
                 created_jobs.append(created)
                 existing_jobs.append(created)
@@ -3389,10 +3709,11 @@ class SubtitleOrchestrator:
         *,
         provider: str,
         model: str,
+        replace_subtitles: bool = False,
     ) -> list[PipelineJob]:
-        """Create external review jobs that remain unpublished until approved."""
+        """Compare completed first and second passes in an independent review."""
 
-        profile = self.store.get_external_model_profile(provider)
+        profile = self._model_profile(provider)
         requested_model = model.strip()
         selected_model = (
             str(profile.get("selected_model", "")).strip()
@@ -3402,7 +3723,7 @@ class SubtitleOrchestrator:
         if (
             profile is None
             or profile["status"] != "ready"
-            or not profile["credential"]
+            or not profile.get("credential")
             or not selected_model
             or selected_model not in profile["models"]
         ):
@@ -3538,10 +3859,8 @@ class SubtitleOrchestrator:
                         prior_generation_id
                     ),
                     comparison_translation_job_id=prior_job_id,
-                    external_model={
-                        "provider": provider,
-                        "model": selected_model,
-                    },
+                    external_model=self._external_selection(profile, selected_model),
+                    replace_subtitles=replace_subtitles,
                 )
                 created_jobs.append(created)
                 existing_jobs.append(created)
@@ -3557,6 +3876,7 @@ class SubtitleOrchestrator:
         execution_mode: str,
     ) -> PipelineJob:
         """Continue translation in a completed transcription's job record."""
+        self.transcript_reviews.require_ready_for_translation(job)
         options = dict(job.options)
         options[TRANSLATION_PROMPT_OPTION] = dict(prompt_snapshot)
         options[TRANSLATION_EXECUTION_MODE_OPTION] = execution_mode
@@ -3759,6 +4079,7 @@ class SubtitleOrchestrator:
         )
         if reusable is None or not reusable.transcript_path:
             raise ValueError(message)
+        self.transcript_reviews.require_ready_for_translation(reusable)
         transcript_path = Path(reusable.transcript_path)
         if not transcript_path.is_file():
             raise ValueError(message)
@@ -3928,6 +4249,107 @@ class SubtitleOrchestrator:
             )
         return normalized_options
 
+    def reconfigure_interrupted_translation(
+        self,
+        job_id: str,
+        *,
+        prompt_selection: str | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        restart_with_current_route: bool = False,
+        use_translation_server: bool = False,
+    ) -> PipelineJob:
+        job = self.store.get(job_id)
+        if job is None:
+            raise ValueError("작업을 찾을 수 없습니다.")
+        if job.operation not in TRANSLATION_OPERATIONS:
+            raise ValueError("번역 작업에서만 프롬프트와 모델을 변경할 수 있습니다.")
+        if job.status not in RETRYABLE_STATUSES | {"translation_paused"}:
+            raise ValueError("중단되거나 일시정지된 번역 작업에서만 변경할 수 있습니다.")
+
+        if use_translation_server and (
+            job.operation not in PHASE_TRANSLATION_OPERATIONS
+            or provider is not None or model is not None
+        ):
+            raise ValueError("번역 서버 자동 배정은 외부 모델을 지정하지 않은 1차·2차에서만 가능합니다.")
+        if job.operation == "external_review" and prompt_selection:
+            raise ValueError("외부 검토는 전용 검토 지침을 사용합니다.")
+
+        options = _translation_options(job)
+        previous_prompt = options.get(TRANSLATION_PROMPT_OPTION)
+        if not isinstance(previous_prompt, Mapping):
+            previous_prompt = self._legacy_prompt_snapshot()
+        next_prompt = dict(previous_prompt)
+        if prompt_selection and prompt_selection.strip():
+            selected = self._prompt_snapshot(prompt_selection)
+            next_prompt = self._prompt_snapshot_for_mode(
+                selected,
+                self._translation_mode(previous_prompt),
+                review_source_generation_id=str(
+                    previous_prompt.get("review_source_generation_id") or ""
+                ) or None,
+            )
+        options[TRANSLATION_PROMPT_OPTION] = next_prompt
+
+        previous_external = options.get("external_model")
+        if use_translation_server:
+            self._require_translation_mode_routes(
+                self._translation_mode(next_prompt),
+                str(options.get(TRANSLATION_EXECUTION_MODE_OPTION, "live")),
+            )
+            options.pop("external_model", None)
+            options.pop("external_translation_batch", None)
+        elif provider is not None or model is not None:
+            if job.operation not in PHASE_TRANSLATION_OPERATIONS and job.operation != "external_review":
+                raise ValueError("독립된 번역 또는 외부 검토 작업에서 모델을 선택하세요.")
+            if not provider or not model:
+                raise ValueError("외부 모델 제공자와 모델을 함께 선택하세요.")
+            profile = self._external_generation_profile(provider=provider, model=model)
+            options["external_model"] = self._external_selection(profile, model)
+            if options["external_model"] != previous_external:
+                options["external_translation_batch"] = self._new_external_translation_batch()
+        elif _uses_external_model(job):
+            if not isinstance(previous_external, Mapping):
+                raise ValueError("외부 모델을 선택하세요.")
+            self._external_generation_profile(
+                provider=str(previous_external.get("provider") or ""),
+                model=str(previous_external.get("model") or ""),
+            )
+
+        if (
+            next_prompt == previous_prompt
+            and options.get("external_model") == previous_external
+            and not restart_with_current_route
+        ):
+            raise ValueError("변경된 프롬프트나 모델이 없습니다.")
+
+        options["translation_configuration_epoch"] = (
+            int(options.get("translation_configuration_epoch") or 0) + 1
+        )
+
+        self.store.update(
+            job.id,
+            options_json=json.dumps(options, ensure_ascii=False, sort_keys=True),
+            translation_path=None,
+            translation_chunks_total=0,
+            translation_chunks_completed=0,
+            srt_path=None,
+            ass_path=None,
+        )
+        self.store.add_event(
+            job.id, "info", "translation configuration changed before retry",
+            event_code="translation.configuration_changed",
+            phase="translation",
+            payload={
+                "prompt_revision_id": next_prompt.get("revision_id"),
+                "external_model": options.get("external_model"),
+                "configuration_epoch": options["translation_configuration_epoch"],
+            },
+        )
+        if job.status == "translation_paused":
+            return self.resume_translation(job.id)
+        return self.retry(job.id)
+
     def retry(self, job_id: str) -> PipelineJob:
         job = self.store.get(job_id)
         if job is None:
@@ -3977,7 +4399,7 @@ class SubtitleOrchestrator:
         ):
             target_status = "audio_ready"
 
-        retry_options = dict(job.options)
+        retry_options = _translation_options(job)
         chunk_adjusted = False
         backend = str(retry_options.get("backend", ""))
         if backend == "whisperx":
@@ -4020,7 +4442,7 @@ class SubtitleOrchestrator:
             "translation_pause_requested": 0,
             "job_stop_requested": 0,
         }
-        if chunk_adjusted:
+        if retry_options != job.options:
             retry_fields["options_json"] = json.dumps(
                 retry_options,
                 sort_keys=True,
@@ -4052,7 +4474,11 @@ class SubtitleOrchestrator:
                 )
             )
         self.store.update(job.id, **retry_fields)
-        if job.phase == "translation" or job.blocked_stage == "translation":
+        if (
+            (job.phase == "translation" or job.blocked_stage == "translation")
+            and job.operation in TRANSLATION_OPERATIONS
+            and not _uses_external_model(job)
+        ):
             self._set_translation_circuit("ready")
         if chunk_adjusted:
             self.store.add_event(
@@ -4274,6 +4700,8 @@ class SubtitleOrchestrator:
         translation_mode: str | None = None,
         review_source_generation_id: str | None = None,
         execution_mode: str | None = None,
+        model: str | None = None,
+        upstream_provider: str | None = None,
     ) -> PipelineJob:
         """Reset translation only while preserving a completed transcript."""
         job = self.store.get(job_id)
@@ -4283,6 +4711,13 @@ class SubtitleOrchestrator:
             raise ValueError(
                 "translation can only be restarted for completed jobs"
             )
+        if not _uses_external_model(job) and (model is not None or upstream_provider is not None):
+            raise ValueError("외부 모델을 사용하는 작업에서만 모델과 추론 제공자를 변경할 수 있습니다.")
+        if job.operation == "external_review":
+            if not isinstance(job.options.get("external_model"), Mapping):
+                raise ValueError("외부 검토 모델을 선택하세요.")
+            if prompt_category_id:
+                raise ValueError("외부 검토는 전용 검토 지침을 사용합니다.")
         if not job.transcript_path:
             raise ValueError("transcript artifact is unavailable")
 
@@ -4371,7 +4806,28 @@ class SubtitleOrchestrator:
         if resolved_execution_mode not in {"live", "batch"}:
             raise ValueError("지원하지 않는 번역 실행 모드입니다.")
 
-        updated_options = dict(job.options)
+        updated_options = _translation_options(job)
+        external_selection = updated_options.get("external_model")
+        if model is not None:
+            if not isinstance(external_selection, Mapping):
+                raise ValueError("외부 모델 선택 정보가 없습니다.")
+            profile = self._external_generation_profile(
+                provider=str(external_selection["provider"]), model=model,
+            )
+            if model.strip() != external_selection["model"]:
+                external_selection = self._external_selection(profile, model)
+                updated_options["external_model"] = external_selection
+        if upstream_provider is not None:
+            if (
+                not isinstance(external_selection, Mapping)
+                or external_selection.get("provider") != "openrouter"
+                or not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{0,127}", upstream_provider)
+            ):
+                raise ValueError("OpenRouter 작업의 올바른 추론 제공자 slug를 지정하세요.")
+            external_selection = {
+                **external_selection, "upstream_provider": upstream_provider,
+            }
+            updated_options["external_model"] = external_selection
         if prompt_category_id:
             base_prompt_snapshot = self._prompt_snapshot(prompt_category_id)
         elif not isinstance(
@@ -4389,6 +4845,14 @@ class SubtitleOrchestrator:
             else self._translation_mode(base_prompt_snapshot)
         )
         source_generation_id = review_source_generation_id
+        if job.operation in {"review_translate", "external_review"}:
+            # A restart must read the original parent, never the last output of this job.
+            resolved_translation_mode = "review_existing"
+            source_generation_id = str(job.options.get("input_translation_generation_id") or "")
+            if not source_generation_id:
+                raise ValueError("이 작업의 이전 단계 번역 결과를 찾을 수 없습니다.")
+        elif job.operation == "draft_translate":
+            resolved_translation_mode = "draft_only"
         if resolved_translation_mode == "review_existing":
             source_generation, _source_items = self._review_source_generation(
                 selected_job,
@@ -4402,10 +4866,19 @@ class SubtitleOrchestrator:
             raise ValueError(
                 "1차 번역 결과 지정은 2차 보정에서만 사용할 수 있습니다."
             )
-        self._require_translation_mode_routes(
-            resolved_translation_mode,
-            resolved_execution_mode,
-        )
+        if isinstance(external_selection, Mapping):
+            profile = self._external_generation_profile(
+                provider=str(external_selection["provider"]),
+                model=str(external_selection["model"]),
+            )
+            if profile.get("zdr") or job.options["external_model"].get("zdr"):
+                external_selection = {**external_selection, "zdr": True}
+                updated_options["external_model"] = external_selection
+        else:
+            self._require_translation_mode_routes(
+                resolved_translation_mode,
+                resolved_execution_mode,
+            )
         updated_prompt_snapshot = self._prompt_snapshot_for_mode(
             base_prompt_snapshot,
             resolved_translation_mode,
@@ -4432,6 +4905,14 @@ class SubtitleOrchestrator:
             updated_prompt_snapshot,
             origin="restart",
             force_new=True,
+            model=(
+                str(external_selection["model"])
+                if isinstance(external_selection, Mapping) else None
+            ),
+            endpoint_key=(
+                f"external:{external_selection['provider']}"
+                if isinstance(external_selection, Mapping) else None
+            ),
         )
         self._write_translation_generation_snapshot(
             translation_path,
@@ -4447,6 +4928,8 @@ class SubtitleOrchestrator:
             transcript_revision_id=selected_revision_id,
             stt_job_id=selected_job.stt_job_id,
             translation_path=str(translation_path),
+            srt_path=None if job.operation == "draft_translate" else job.srt_path,
+            ass_path=None if job.operation == "draft_translate" else job.ass_path,
             blocked_stage=None,
             error=None,
             translation_chunks_total=0,
@@ -4476,6 +4959,7 @@ class SubtitleOrchestrator:
                 "prompt_revision_id": generation.get("prompt_revision_id"),
                 "translation_mode": resolved_translation_mode,
                 "review_source_generation_id": source_generation_id,
+                "external_model": external_selection,
             },
         )
         restarted = self.store.get(job.id)
@@ -4683,6 +5167,7 @@ class SubtitleOrchestrator:
         self.store.update(
             job.id,
             status="transcribed",
+            options_json=json.dumps(_translation_options(job), ensure_ascii=False, sort_keys=True),
             translation_pause_requested=0,
             blocked_stage=None,
             error=None,
@@ -5297,8 +5782,10 @@ class SubtitleOrchestrator:
             self._stop_event.wait(1.0)
 
     def _scheduler_tick(self) -> None:
+        self.transcript_reviews.resume_pending()
         self._reconcile_interrupted_jobs()
         self._schedule_runtime_reprobes()
+        self._schedule_translation_reprobes()
         if not self.store.ids_with_status("rendering"):
             self._dispatch_one(
                 "translated",
@@ -5320,6 +5807,32 @@ class SubtitleOrchestrator:
         if self.stt_gate_state == "ready":
             self._dispatch_transcriptions()
         self._dispatch_translations()
+
+    def _schedule_translation_reprobes(self) -> None:
+        now = time.monotonic()
+        for group in self._translation_routing.groups():
+            stage = str(group["stage"])
+            for server in group["servers"]:
+                if not server["enabled"] or server["status"] != "unavailable":
+                    continue
+                key = (stage, str(server["id"]))
+                if now < self._translation_probe_after.get(key, 0.0):
+                    continue
+                self._translation_probe_after[key] = now + 30.0
+                self._runtime_probe_executor.submit(
+                    self._probe_translation_server_for_recovery,
+                    stage,
+                    str(server["id"]),
+                )
+
+    def _probe_translation_server_for_recovery(
+        self, stage: str, server_id: str
+    ) -> None:
+        try:
+            self._translation_routing.probe_server(stage, server_id)
+        except (ExternalServiceError, ValueError):
+            return
+        self._refresh_translation_circuit_from_routing()
 
     def _schedule_runtime_reprobes(self) -> None:
         now = time.time()
@@ -5349,6 +5862,43 @@ class SubtitleOrchestrator:
             )
 
     def _dispatch_transcriptions(self) -> int:
+        pending_jobs = [
+            self.store.get(job_id)
+            for job_id in self.store.ids_with_status("audio_ready")
+        ]
+        needs_capabilities = any(
+            job is not None and "backend" in job.options
+            for job in pending_jobs
+        )
+        priority_jobs = [
+            job
+            for status in ("queued", "extracting", "audio_ready")
+            for job_id in self.store.ids_with_status(status)
+            if (job := self.store.get(job_id)) is not None
+            and not job.job_stop_requested
+            and isinstance(job.options.get("transcript_review_audio"), Mapping)
+        ]
+        if needs_capabilities:
+            with self._runtime_lock:
+                unprobed = [
+                    str(definition["id"])
+                    for definition in self._runtime_definitions()
+                    if definition["enabled"]
+                    and self._runtime_health.get(
+                        str(definition["id"]), {}
+                    ).get("status") in {"unknown", "ready"}
+                    and self._runtime_health.get(
+                        str(definition["id"]), {}
+                    ).get("readiness") is None
+                ]
+            for runtime_id in unprobed:
+                self._set_runtime_health(runtime_id, "checking")
+                self._runtime_probe_executor.submit(
+                    self.probe_runtime_endpoint,
+                    runtime_id,
+                )
+            if unprobed:
+                return 0
         with self._runtime_lock:
             counts = self.store.transcription_runtime_counts()
             health = {
@@ -5389,12 +5939,20 @@ class SubtitleOrchestrator:
                         # Backward compatibility for runtimes predating
                         # capability advertisement.
                         return True
-                    backend = str(job.options.get("backend", "kotoba"))
+                    backend = str(job.options.get("backend", "hybrid"))
                     capability = advertised_backends.get(backend)
                     return (
                         isinstance(capability, Mapping)
                         and capability.get("status") == "ready"
                     )
+
+                priority_waiting = any(
+                    (current := self.store.get(job.id)) is not None
+                    and current.status in {"queued", "extracting", "audio_ready"}
+                    and not current.job_stop_requested
+                    and supports_runtime(current)
+                    for job in priority_jobs
+                )
 
                 if not self._dispatch_one(
                     "audio_ready",
@@ -5403,7 +5961,10 @@ class SubtitleOrchestrator:
                     self._stt_executor,
                     self._transcribe,
                     stt_runtime_id=runtime_id,
-                    job_filter=supports_runtime,
+                    job_filter=lambda job: supports_runtime(job) and (
+                        not priority_waiting
+                        or isinstance(job.options.get("transcript_review_audio"), Mapping)
+                    ),
                 ):
                     continue
                 dispatched += 1
@@ -5413,6 +5974,50 @@ class SubtitleOrchestrator:
                 ) % len(slots)
         return dispatched
 
+    def _register_translation_assignment(
+        self, job_id: str, stage: str, server_id: str, workers: int
+    ) -> None:
+        with self._translation_assignment_lock:
+            self._translation_assignments[job_id] = (
+                stage, server_id, workers
+            )
+
+    def _translation_assignment(
+        self, job_id: str
+    ) -> tuple[str, str, int] | None:
+        with self._translation_assignment_lock:
+            return self._translation_assignments.get(job_id)
+
+    def _translation_assignment_is_current(
+        self, job_id: str, mode: str
+    ) -> bool:
+        with self._translation_assignment_lock:
+            assignment = self._translation_assignments.get(job_id)
+            if assignment is None:
+                return True
+            stage, server_id, workers = assignment
+            assigned_ids = [
+                active_id
+                for active_id, (active_stage, active_server, _active_workers)
+                in self._translation_assignments.items()
+                if active_stage == stage and active_server == server_id
+            ]
+        server = next(
+            (
+                candidate
+                for candidate in self._translation_routing.available_job_servers(
+                    stage, mode
+                )
+                if candidate.id == server_id
+            ),
+            None,
+        )
+        return bool(
+            server is not None
+            and server.workers_per_job == workers
+            and assigned_ids.index(job_id) < server.capacity
+        )
+
     def _dispatch_translations(self) -> int:
         def execution_mode(job: PipelineJob) -> str:
             mode = str(
@@ -5421,12 +6026,12 @@ class SubtitleOrchestrator:
             return mode if mode in {"live", "batch"} else "live"
 
         def local_stages(job: PipelineJob) -> tuple[str, ...]:
+            if _uses_external_model(job):
+                return ()
             if job.operation == "draft_translate":
                 return ("draft",)
             if job.operation == "review_translate":
                 return ("review",)
-            if job.operation == "external_review":
-                return ()
             prompt_snapshot = job.options.get(TRANSLATION_PROMPT_OPTION)
             if not isinstance(prompt_snapshot, Mapping):
                 prompt_snapshot = self._legacy_prompt_snapshot()
@@ -5453,20 +6058,22 @@ class SubtitleOrchestrator:
                 for stage in local_stages(job)
             ]
 
-        current_running = running_jobs()
-        external_running = any(
-            job.operation == "external_review" for job in current_running
-        )
         dispatched = 0
-        if not external_running and self._dispatch_one(
-            "transcribed",
-            "translation_running",
-            "external review",
-            self._translation_executor,
-            self._translate,
-            job_filter=lambda job: job.operation == "external_review",
+        # Independent queues for external draft, second pass and comparison.
+        for stage, matches in (
+            ("external review", lambda job: job.operation == "external_review"),
+            ("translation", lambda job: job.operation == "draft_translate" and _uses_external_model(job)),
+            ("translation", lambda job: job.operation == "review_translate" and _uses_external_model(job)),
         ):
-            dispatched += 1
+            if not any(matches(job) for job in running_jobs()) and self._dispatch_one(
+                "transcribed",
+                "translation_running",
+                stage,
+                self._translation_executor,
+                self._translate,
+                job_filter=matches,
+            ):
+                dispatched += 1
 
         if self.translation_circuit_state != "ready":
             return dispatched
@@ -5491,8 +6098,17 @@ class SubtitleOrchestrator:
             for stage in stages:
                 occupied_hosts: set[str] = set()
                 for active_stage, active_mode in active_routes:
-                    if stage == active_stage:
+                    if stage == active_stage and (
+                        job.operation not in {"draft_translate", "review_translate"}
+                        or any(
+                            active.operation not in {"draft_translate", "review_translate"}
+                            and stage in local_stages(active)
+                            for active in running_jobs()
+                        )
+                    ):
                         return True
+                    if stage == active_stage:
+                        continue
                     occupied_hosts.update(
                         self._translation_routing.configured_hosts(
                             active_stage,
@@ -5513,42 +6129,101 @@ class SubtitleOrchestrator:
             job
             for job_id in self.store.dispatchable_ids_with_status("transcribed")
             if (job := self.store.get(job_id)) is not None
+            and not _uses_external_model(job)
         ]
-        independent_operations = {"draft_translate", "review_translate"}
         for selected_operation, selected_stage in (
             ("draft_translate", "draft"),
             ("review_translate", "review"),
         ):
-            if not any(
-                job.operation == selected_operation for job in waiting_jobs
-            ):
+            if sum(
+                selected_stage in local_stages(job)
+                for job in running_jobs()
+            ) >= 8:
                 continue
-            if self._dispatch_one(
-                "transcribed",
-                "translation_running",
-                "translation",
-                self._translation_executor,
-                self._translate,
-                job_filter=lambda job: (
-                    job.operation == selected_operation
-                    and has_route(job, (selected_stage,))
-                    and not conflicts_with_active_route(
-                        job,
-                        (selected_stage,),
+            for waiting_job in waiting_jobs:
+                if (
+                    waiting_job.operation != selected_operation
+                    or not has_route(waiting_job, (selected_stage,))
+                    or conflicts_with_active_route(waiting_job, (selected_stage,))
+                ):
+                    continue
+                mode = execution_mode(waiting_job)
+                occupied_hosts = {
+                    host
+                    for active_stage, active_mode in active_local_routes()
+                    if active_stage != selected_stage
+                    for host in self._translation_routing.configured_hosts(
+                        active_stage, active_mode
                     )
-                ),
-            ):
-                dispatched += 1
+                }
+                available_servers = self._translation_routing.available_job_servers(
+                    selected_stage, mode
+                )
+                with self._translation_assignment_lock:
+                    counts = {
+                        server.id: sum(
+                            assigned_stage == selected_stage
+                            and assigned_server == server.id
+                            for assigned_stage, assigned_server, _workers
+                            in self._translation_assignments.values()
+                        )
+                        for server in available_servers
+                    }
+                    unassigned_count = sum(
+                        job.operation == selected_operation
+                        and not _uses_external_model(job)
+                        and job.id not in self._translation_assignments
+                        for job in running_jobs()
+                    )
+                for server in available_servers:
+                    occupied = min(
+                        unassigned_count,
+                        max(0, server.capacity - counts[server.id]),
+                    )
+                    counts[server.id] += occupied
+                    unassigned_count -= occupied
+                servers = [
+                    server
+                    for server in available_servers
+                    if counts[server.id] < server.capacity
+                    and (urlsplit(server.base_url).hostname or "").casefold()
+                    not in occupied_hosts
+                ]
+                if not servers:
+                    continue
+                server = min(
+                    servers,
+                    key=lambda item: (
+                        counts[item.id] / item.capacity,
+                        counts[item.id],
+                    ),
+                )
+                if self._dispatch_one(
+                    "transcribed",
+                    "translation_running",
+                    "translation",
+                    self._translation_executor,
+                    self._translate,
+                    job_filter=lambda job: job.id == waiting_job.id,
+                    on_claim=lambda job: self._register_translation_assignment(
+                        job.id, selected_stage, server.id, server.workers_per_job
+                    ),
+                ):
+                    dispatched += 1
+                    break
         independent_active = any(
-            job.operation in independent_operations for job in running_jobs()
+            job.operation in PHASE_TRANSLATION_OPERATIONS and not _uses_external_model(job)
+            for job in running_jobs()
         )
         independent_paused = any(
             (job := self.store.get(job_id)) is not None
-            and job.operation in independent_operations
+            and job.operation in PHASE_TRANSLATION_OPERATIONS
+            and not _uses_external_model(job)
             for job_id in self.store.ids_with_status("translation_paused")
         )
         independent_waiting = any(
-            job.operation in independent_operations for job in waiting_jobs
+            job.operation in PHASE_TRANSLATION_OPERATIONS
+            for job in waiting_jobs
         )
         if independent_active or independent_paused or independent_waiting:
             return dispatched
@@ -5586,6 +6261,7 @@ class SubtitleOrchestrator:
         *,
         stt_runtime_id: str | None = None,
         job_filter: Callable[[PipelineJob], bool] | None = None,
+        on_claim: Callable[[PipelineJob], None] | None = None,
     ) -> bool:
         waiting_ids = self.store.dispatchable_ids_with_status(waiting)
         for job_id in waiting_ids:
@@ -5594,34 +6270,62 @@ class SubtitleOrchestrator:
                 job_filter is not None and not job_filter(waiting_job)
             ):
                 continue
+            if (
+                waiting == "transcribed"
+                and waiting_job.operation == "full"
+                and not self.transcript_reviews.ready_for_translation(waiting_job)
+            ):
+                continue
+            vram_waiting = (
+                stage == "transcription"
+                and self._uses_ollama_vram_guard(waiting_job)
+            )
+            claimed_status = "vram_waiting" if vram_waiting else running
             lease_token = self.store.claim_for_dispatch(
                 job_id,
                 waiting,
-                running,
+                claimed_status,
                 lease_owner=self._worker_id,
                 lease_seconds=JOB_LEASE_SECONDS,
                 stt_runtime_id=stt_runtime_id,
             )
             if lease_token is None:
                 continue
-            self.store.add_event(
-                job_id,
-                "info",
-                f"{stage} started",
-                event_code="stage.started",
-                from_state=JobState.WAITING.value,
-                to_state=JobState.RUNNING.value,
-                phase=EVENT_PHASE_BY_STAGE[stage],
-                payload={
-                    "waiting_status": waiting,
-                    "running_status": running,
-                    **(
-                        {"runtime_id": stt_runtime_id}
-                        if stt_runtime_id is not None
-                        else {}
-                    ),
-                },
-            )
+            if on_claim is not None:
+                on_claim(waiting_job)
+            if vram_waiting:
+                self.store.add_event(
+                    job_id,
+                    "info",
+                    "waiting for protected Ollama model to leave VRAM",
+                    event_code="transcription.vram_waiting",
+                    from_state=JobState.WAITING.value,
+                    to_state=JobState.WAITING.value,
+                    phase="transcription",
+                    payload={
+                        "reason_code": JobReason.VRAM_BUSY.value,
+                        "runtime_id": stt_runtime_id,
+                    },
+                )
+            else:
+                self.store.add_event(
+                    job_id,
+                    "info",
+                    f"{stage} started",
+                    event_code="stage.started",
+                    from_state=JobState.WAITING.value,
+                    to_state=JobState.RUNNING.value,
+                    phase=EVENT_PHASE_BY_STAGE[stage],
+                    payload={
+                        "waiting_status": waiting,
+                        "running_status": running,
+                        **(
+                            {"runtime_id": stt_runtime_id}
+                            if stt_runtime_id is not None
+                            else {}
+                        ),
+                    },
+                )
             self._submit_stage(
                 executor,
                 job_id,
@@ -5690,30 +6394,11 @@ class SubtitleOrchestrator:
             )
             lease_heartbeat.start()
         hard_breaker_engaged = False
+        vram_guarded = stage == "transcription" and (
+            self._uses_ollama_vram_guard(job)
+        )
         try:
             self._raise_if_job_stop_requested(job_id)
-            if (
-                stage == "transcription"
-                and (job.stt_runtime_id or BUILTIN_RUNTIME_ID)
-                == BUILTIN_RUNTIME_ID
-            ):
-                breaker = (
-                    self._translation_routing.engage_stt_hard_breaker()
-                )
-                hard_breaker_engaged = bool(breaker["enabled"])
-                if hard_breaker_engaged:
-                    self.store.add_event(
-                        job_id,
-                        "info",
-                        "shared-accelerator translation hard breaker engaged",
-                        event_code="transcription.hard_breaker.engaged",
-                        phase="transcription",
-                        payload={
-                            "unloaded_models": len(
-                                breaker["unloaded_models"]
-                            ),
-                        },
-                    )
             resource_context = nullcontext()
             if stage == "transcription":
                 definition = self._runtime_definition(
@@ -5722,9 +6407,104 @@ class SubtitleOrchestrator:
                 resource_context = self._resource_groups.reserve(
                     str(definition["resource_group_id"]),
                     timeout=self.settings.translation_read_timeout_seconds,
+                    exclusive=True,
                 )
             with resource_context:
+                if vram_guarded:
+                    guard = self._ollama_vram_guard
+                    if guard is None:
+                        raise OllamaVRAMGuardError(
+                            "Ollama VRAM guard가 설정되지 않았습니다."
+                        )
+                    deadline = (
+                        time.monotonic()
+                        + guard.settings.drain_timeout_seconds
+                    )
+                    try:
+                        barrier = (
+                            self._translation_routing.engage_stt_request_barrier(
+                                deadline=deadline,
+                                should_stop=lambda: bool(
+                                    (current := self.store.get(job_id))
+                                    and current.job_stop_requested
+                                ),
+                            )
+                        )
+                    except ExternalServiceError as error:
+                        raise OllamaVRAMBusy(str(error)) from error
+                    hard_breaker_engaged = bool(barrier["enabled"])
+                    vram_lease = guard.acquire(
+                        deadline=deadline,
+                        should_stop=lambda: bool(
+                            (current := self.store.get(job_id))
+                            and current.job_stop_requested
+                        ),
+                        on_violation=lambda message: (
+                            self._cancel_guarded_transcription(
+                                job_id,
+                                message,
+                            )
+                        ),
+                    )
+                    self._register_ollama_vram_lease(job_id, vram_lease)
+                    self._raise_if_ollama_vram_conflict(job_id)
+                    if job.status == "vram_waiting":
+                        if not self.store.update_if_lease(
+                            job_id,
+                            lease_owner=self._worker_id,
+                            lease_token=job.lease_token,
+                            status="transcription_running",
+                        ):
+                            raise WorkerLeaseLost(
+                                "worker lease was superseded during VRAM wait"
+                            )
+                        self.store.add_event(
+                            job_id,
+                            "info",
+                            "transcription started after Ollama VRAM release",
+                            event_code="stage.started",
+                            from_state=JobState.WAITING.value,
+                            to_state=JobState.RUNNING.value,
+                            phase="transcription",
+                            payload={
+                                "runtime_id": job.stt_runtime_id,
+                                "protected_model": guard.settings.target_model,
+                            },
+                        )
+                        refreshed = self.store.get(job_id)
+                        if refreshed is None:
+                            raise WorkerLeaseLost(
+                                "VRAM-ready transcription job disappeared"
+                            )
+                        job = refreshed
+                elif (
+                    stage == "transcription"
+                    and (job.stt_runtime_id or BUILTIN_RUNTIME_ID)
+                    == BUILTIN_RUNTIME_ID
+                ):
+                    breaker = (
+                        self._translation_routing.engage_stt_hard_breaker()
+                    )
+                    hard_breaker_engaged = bool(breaker["enabled"])
+                    if hard_breaker_engaged:
+                        self.store.add_event(
+                            job_id,
+                            "info",
+                            "shared-accelerator translation hard breaker "
+                            "engaged",
+                            event_code="transcription.hard_breaker.engaged",
+                            phase="transcription",
+                            payload={
+                                "unloaded_models": len(
+                                    breaker["unloaded_models"]
+                                ),
+                            },
+                        )
+                if vram_guarded:
+                    self._raise_if_ollama_vram_conflict(job_id)
                 operation(job)
+                if vram_guarded:
+                    self._raise_if_ollama_vram_conflict(job_id)
             self._raise_if_job_stop_requested(job_id)
         except WorkerLeaseLost:
             self._record_lease_fencing_rejection(stage, "worker_result")
@@ -5733,8 +6513,17 @@ class SubtitleOrchestrator:
                 stage,
                 job_id,
             )
-        except OperationStopped:
+        except (OllamaVRAMGuardCancelled, STTBarrierCancelled):
             self._mark_job_stopped(job, stage)
+        except OllamaVRAMGuardError as error:
+            self._block_ollama_vram_job(job, error)
+        except OperationStopped:
+            try:
+                self._raise_if_ollama_vram_conflict(job_id)
+            except OllamaVRAMGuardError as error:
+                self._block_ollama_vram_job(job, error)
+            else:
+                self._mark_job_stopped(job, stage)
         except RemoteTranscriptionFailed as error:
             message = self._sanitize_error(str(error))
             failed_runtime_id = job.stt_runtime_id or BUILTIN_RUNTIME_ID
@@ -5840,7 +6629,7 @@ class SubtitleOrchestrator:
                 job_id,
                 "info",
                 f"translation deferred: {message}",
-                event_code="translation.hard_breaker.deferred",
+                event_code="translation.deferred",
                 from_state=JobState.RUNNING.value,
                 to_state=JobState.WAITING.value,
                 phase="translation",
@@ -5875,6 +6664,8 @@ class SubtitleOrchestrator:
                 "review_translate": "2차 번역 서버",
                 "external_review": "외부 검토 모델",
             }.get(job.operation)
+            if job.operation in PHASE_TRANSLATION_OPERATIONS and _uses_external_model(job):
+                phase_label = "1차 번역 외부 모델" if job.operation == "draft_translate" else "2차 번역 외부 모델"
             if phase_label:
                 message = f"{phase_label} 연결 불가: {message}"
             if not self._update_stage_job(
@@ -5889,7 +6680,7 @@ class SubtitleOrchestrator:
                     "terminal_transition",
                 )
                 return
-            if stage == "translation" and job.operation != "external_review":
+            if stage == "translation" and not _uses_external_model(job):
                 self._set_translation_circuit(
                     "lost",
                     reason_code=JobReason.LM_UNAVAILABLE.value,
@@ -5958,6 +6749,10 @@ class SubtitleOrchestrator:
             )
             LOGGER.exception("job %s %s failed", job_id, stage)
         finally:
+            self._release_ollama_vram_lease(job_id)
+            if stage == "translation":
+                with self._translation_assignment_lock:
+                    self._translation_assignments.pop(job_id, None)
             if hard_breaker_engaged:
                 self._translation_routing.release_stt_hard_breaker()
                 try:
@@ -6006,6 +6801,42 @@ class SubtitleOrchestrator:
         current = self.store.get(job_id)
         if current is not None and current.job_stop_requested:
             raise OperationStopped("job stop requested")
+
+    def _block_ollama_vram_job(
+        self,
+        job: PipelineJob,
+        error: OllamaVRAMGuardError,
+    ) -> None:
+        current = self.store.get(job.id)
+        if current is not None and current.job_stop_requested:
+            self._mark_job_stopped(job, "transcription")
+            return
+        message = self._sanitize_error(str(error))
+        from_state = current.state if current is not None else job.state
+        if not self._update_stage_job(
+            job,
+            status="blocked",
+            blocked_stage="transcription",
+            reason_code=JobReason.VRAM_BUSY.value,
+            error=message,
+            stt_job_id=None,
+        ):
+            self._record_lease_fencing_rejection(
+                "transcription",
+                "vram_guard_terminal_transition",
+            )
+            return
+        self.store.add_event(
+            job.id,
+            "warning",
+            f"transcription blocked by Ollama VRAM guard: {message}",
+            event_code="stage.blocked",
+            from_state=from_state,
+            to_state=JobState.BLOCKED.value,
+            phase="transcription",
+            payload={"reason_code": JobReason.VRAM_BUSY.value},
+        )
+        LOGGER.warning("job %s blocked by Ollama VRAM guard: %s", job.id, message)
 
     def _requeue_transcription_after_runtime_failure(
         self,
@@ -6327,6 +7158,15 @@ class SubtitleOrchestrator:
                     "runtime_id": runtime_id,
                 },
             )
+            if self._ollama_vram_stop_requested(job.id):
+                try:
+                    stt_client.cancel_job(remote_job_id)
+                except ExternalServiceError:
+                    LOGGER.exception(
+                        "failed to cancel newly accepted guarded "
+                        "transcription %s",
+                        job.id,
+                    )
 
         def update_transcription_progress(progress: Mapping[str, Any]) -> None:
             fields: dict[str, Any] = {}
@@ -6379,11 +7219,15 @@ class SubtitleOrchestrator:
             existing_job_id=job.stt_job_id,
             on_job_created=save_remote_job,
             on_progress=update_transcription_progress,
-            should_stop=lambda: bool(
-                (current := self.store.get(job.id))
-                and current.job_stop_requested
+            should_stop=lambda: (
+                bool(
+                    (current := self.store.get(job.id))
+                    and current.job_stop_requested
+                )
+                or self._ollama_vram_stop_requested(job.id)
             ),
         )
+        self._raise_if_ollama_vram_conflict(job.id)
         offset = float(job.options["start_seconds"])
         if offset:
             for segment in payload["segments"]:
@@ -6485,6 +7329,7 @@ class SubtitleOrchestrator:
             },
         )
         noise_filter = payload.get("noise_filter")
+        self.transcript_reviews.ensure_automatic(job.id)
         if isinstance(noise_filter, Mapping):
             removed_count = noise_filter.get("removed_count")
             if isinstance(removed_count, int) and removed_count > 0:
@@ -6499,6 +7344,7 @@ class SubtitleOrchestrator:
         self,
         *,
         request_observer: Callable[[Mapping[str, Any]], None] | None = None,
+        preferred_server_id: str | None = None,
     ) -> OpenAICompatibleClient:
         return OpenAICompatibleClient(
             "",
@@ -6517,9 +7363,35 @@ class SubtitleOrchestrator:
                     request_observer=(
                         request_observer or self.record_external_request
                     ),
+                    preferred_server_id=preferred_server_id,
                 )
             ),
         )
+
+    @staticmethod
+    def _new_external_translation_batch() -> dict[str, int]:
+        return {
+            "max_segments": 120,
+            "max_characters": 24000,
+            "max_output_tokens": 16384,
+        }
+
+    def _external_translation_batch(self, job: PipelineJob) -> dict[str, int]:
+        snapshot = job.options.get("external_translation_batch")
+        if snapshot is not None:
+            keys = ("max_segments", "max_characters", "max_output_tokens")
+            if not isinstance(snapshot, Mapping) or any(
+                type(snapshot.get(key)) is not int or snapshot[key] < 1
+                for key in keys
+            ):
+                raise ValueError("외부 모델의 배치 설정이 올바르지 않습니다.")
+            return {key: snapshot[key] for key in keys}
+        # Jobs created before the larger-batch policy keep their checkpoints.
+        return {
+            "max_segments": self.settings.translation_batch_segments,
+            "max_characters": self.settings.translation_batch_characters,
+            "max_output_tokens": 4096,
+        }
 
     def _translation_generation_contract(
         self,
@@ -6542,13 +7414,29 @@ class SubtitleOrchestrator:
         ).strip()
         if execution_mode not in {"live", "batch"}:
             execution_mode = "live"
+        pooled_stage = {
+            "draft_translate": "draft",
+            "review_translate": "review",
+        }.get(job.operation) if model is None else None
         selected_model = (
-            model or self._translation_routing.model_contract()
+            f"translation-pool:{pooled_stage}"
+            if pooled_stage is not None
+            else model or self._translation_routing.model_contract()
         ).strip()
         selected_endpoint = (
-            endpoint_key
+            f"translation-stage:{pooled_stage}"
+            if pooled_stage is not None
+            else endpoint_key
             or self._translation_routing.endpoint_contract(execution_mode)
         ).rstrip("/")
+        batch_contract: dict[str, int] = {}
+        if model is not None and "external_translation_batch" in job.options:
+            batch = self._external_translation_batch(job)
+            batch_contract = {
+                "batch_segments": batch["max_segments"],
+                "batch_characters": batch["max_characters"],
+                "max_output_tokens": batch["max_output_tokens"],
+            }
         config_hash = _canonical_payload_hash(
             {
                 "schema_version": TRANSLATION_SCHEMA_VERSION,
@@ -6557,7 +7445,9 @@ class SubtitleOrchestrator:
                 "endpoint_key": selected_endpoint,
                 "model": selected_model,
                 "request_options": (
-                    self._translation_routing.request_options_contract()
+                    "dynamic-server-routing"
+                    if pooled_stage is not None
+                    else self._translation_routing.request_options_contract()
                     if model is None
                     else "external-provider-defaults"
                 ),
@@ -6565,6 +7455,26 @@ class SubtitleOrchestrator:
                 "target_language": "ko",
                 "batch_segments": self.settings.translation_batch_segments,
                 "batch_characters": self.settings.translation_batch_characters,
+                **batch_contract,
+                **(
+                    {"upstream_provider": job.options["external_model"]["upstream_provider"]}
+                    if model is not None
+                    and isinstance(job.options.get("external_model"), Mapping)
+                    and job.options["external_model"].get("upstream_provider")
+                    else {}
+                ),
+                **(
+                    {"zdr": True}
+                    if model is not None
+                    and isinstance(job.options.get("external_model"), Mapping)
+                    and job.options["external_model"].get("zdr") is True
+                    else {}
+                ),
+                **(
+                    {"configuration_epoch": job.options["translation_configuration_epoch"]}
+                    if "translation_configuration_epoch" in job.options
+                    else {}
+                ),
             }
         )
         return {
@@ -6824,21 +7734,22 @@ class SubtitleOrchestrator:
         if execution_mode not in {"live", "batch"}:
             execution_mode = "live"
         external_profile: Mapping[str, Any] | None = None
-        external_selection = job.options.get("external_model")
-        if job.operation == "external_review":
+        is_external_review = job.operation == "external_review"
+        if _uses_external_model(job):
+            if is_external_review and translation_mode != "review_existing":
+                raise ValueError("외부 검토에는 완료된 1차와 2차 번역이 필요합니다.")
+            external_selection = job.options.get("external_model")
             if not isinstance(external_selection, Mapping):
                 raise ValueError("외부 모델 선택 정보가 없습니다.")
             provider = str(external_selection.get("provider", "")).strip()
             selected_model = str(
                 external_selection.get("model", "")
             ).strip()
-            external_profile = self.store.get_external_model_profile(
-                provider
-            )
+            external_profile = self._model_profile(provider)
             if (
                 external_profile is None
                 or external_profile["status"] != "ready"
-                or not external_profile["credential"]
+                or not external_profile.get("credential")
                 or selected_model not in external_profile["models"]
             ):
                 raise ExternalServiceError(
@@ -6851,6 +7762,12 @@ class SubtitleOrchestrator:
                 execution_mode,
                 error_type=ExternalServiceError,
             )
+            options = _translation_options(job)
+            if options != job.options:
+                self._require_stage_update(
+                    job, options_json=json.dumps(options, ensure_ascii=False, sort_keys=True),
+                )
+                job = replace(job, options=options)
         draft_pass = translation_mode != "review_existing"
         review_rounds = (
             0
@@ -6934,7 +7851,7 @@ class SubtitleOrchestrator:
                     continue
                 measured_active_seconds = active_seconds(intervals)
                 labels: dict[str, str | int | bool] = {
-                    "pass": pass_name,
+                    "pass": "external_review" if is_external_review else pass_name,
                     "outcome": outcome,
                 }
                 if duration_bucket is not None:
@@ -6955,11 +7872,11 @@ class SubtitleOrchestrator:
                     self.store.add_event(
                         job.id,
                         "info",
-                        f"translation {pass_name} timing measured",
+                        f"translation {labels['pass']} timing measured",
                         event_code="translation.pass.measured",
                         phase="translation",
                         payload={
-                            "pass": pass_name,
+                            "pass": labels["pass"],
                             "outcome": outcome,
                             "active_seconds": measured_active_seconds,
                             "request_seconds": request_seconds,
@@ -6974,19 +7891,37 @@ class SubtitleOrchestrator:
                     )
 
         if external_profile is not None:
-            lm_client = external_review_client(
+            batch_limits = self._external_translation_batch(job)
+
+            def observe_completion(observation: Mapping[str, Any]) -> None:
+                self.store.add_event(
+                    job.id, "info", "external translation completion received",
+                    event_code="translation.completion.received", phase="translation",
+                    payload={"generation_id": generation["id"], **observation},
+                )
+
+            lm_client = external_translation_client(
                 provider=str(external_profile["provider"]),
                 base_url=str(external_profile["base_url"]),
                 credential=str(external_profile["credential"]),
                 model=str(external_selection["model"]),
                 region=str(external_profile["region"]),
-                max_segments=self.settings.translation_batch_segments,
-                max_characters=self.settings.translation_batch_characters,
+                **batch_limits,
                 request_observer=observe_translation_request,
+                upstream_provider=external_selection.get("upstream_provider"),
+                # A stricter current profile also protects previously queued jobs.
+                zdr=bool(external_selection.get("zdr") or external_profile.get("zdr")),
+                session_id=job.id if external_selection.get("upstream_provider") else None,
+                completion_observer=observe_completion if provider == "openrouter" else None,
             )
         else:
+            assignment = self._translation_assignment(job.id)
+            client_options: dict[str, Any] = {}
+            if assignment is not None:
+                client_options["preferred_server_id"] = assignment[1]
             lm_client = self._make_translation_client(
                 request_observer=observe_translation_request,
+                **client_options,
             )
         self.store.add_event(
             job.id,
@@ -6998,12 +7933,9 @@ class SubtitleOrchestrator:
                 "execution_mode": execution_mode,
                 "translation_mode": translation_mode,
                 "draft_pass": draft_pass,
-                "local_review_pass": bool(review_rounds),
-                "external_validation": (
-                    "configured"
-                    if self._subtitle_validator.is_complete
-                    else "disabled"
-                ),
+                "review_pass": bool(review_rounds) and not is_external_review,
+                "external_model": external_profile is not None,
+                "external_review": is_external_review,
             },
         )
         if not job.transcript_path:
@@ -7027,7 +7959,7 @@ class SubtitleOrchestrator:
                     generation_id=review_source_generation_id or None,
                 )
             )
-            if job.operation == "external_review":
+            if is_external_review:
                 comparison_translations = (
                     self._external_comparison_translations(job, segments)
                 )
@@ -7229,14 +8161,18 @@ class SubtitleOrchestrator:
             )
 
         translation_outcome = "failed"
-        translation_workers = (
-            1
-            if external_profile is not None
-            else self._translation_routing.worker_limit(
-                execution_mode,
-                stage="draft" if draft_pass else "review",
+        if external_profile is not None:
+            translation_workers = 1
+        else:
+            assignment = self._translation_assignment(job.id)
+            translation_workers = (
+                assignment[2]
+                if assignment is not None
+                else self._translation_routing.worker_limit(
+                    execution_mode,
+                    stage="draft" if draft_pass else "review",
+                )
             )
-        )
         review_priority = (
             self._translation_routing.review_priority(execution_mode)
             if review_rounds and external_profile is None
@@ -7259,6 +8195,11 @@ class SubtitleOrchestrator:
                     on_batch_failed=fail_batch,
                     on_progress=update_translation_progress,
                     should_pause=should_pause,
+                    should_defer=(
+                        lambda: not self._translation_assignment_is_current(
+                            job.id, execution_mode
+                        )
+                    ),
                     max_workers=translation_workers,
                     execution_mode=execution_mode,
                 )
@@ -7654,6 +8595,44 @@ class SubtitleOrchestrator:
             },
         )
 
+    def _backup_draft_subtitles(
+        self, job: PipelineJob, *, srt_path: Path, ass_path: Path
+    ) -> None:
+        """Use the pinned draft even after a partial publication or a retry."""
+        draft_id = job.options.get("input_subtitle_generation_id")
+        if not draft_id:
+            # A translation imported without subtitle files has no pair to save.
+            return
+        draft = self.store.get_subtitle_generation(str(draft_id))
+        parent = self.store.get(str(job.options.get("pipeline_parent_job_id")))
+        if (
+            not draft
+            or not parent
+            or draft["job_id"] != parent.id
+            or parent.source_rel != job.source_rel
+            or parent.operation not in {"draft_translate", "translate", "full"}
+        ):
+            raise ValueError("2차 번역에 사용한 1차 자막 버전을 찾을 수 없습니다.")
+        backup_srt = srt_path.with_suffix(".draft.srt")
+        backup_ass = ass_path.with_suffix(".draft.ass")
+        if self._published_subtitle_pair_matches(
+            draft, srt_path=backup_srt, ass_path=backup_ass
+        ):
+            return
+        if not self._subtitle_generation_files_valid(draft):
+            raise ValueError("1차 자막 원본이 손상되어 2차 자막 교체를 중단했습니다.")
+        copy_files_atomic(
+            (
+                (Path(draft["srt_artifact_path"]), backup_srt),
+                (Path(draft["ass_artifact_path"]), backup_ass),
+            ),
+            overwrite=True,
+        )
+        if not self._published_subtitle_pair_matches(
+            draft, srt_path=backup_srt, ass_path=backup_ass
+        ):
+            raise OSError("1차 자막 백업을 확인하지 못해 2차 자막 교체를 중단했습니다.")
+
     def _publish_subtitle_pair_locked(
         self,
         job: PipelineJob,
@@ -7684,6 +8663,10 @@ class SubtitleOrchestrator:
                 ):
                     raise WorkerLeaseLost("worker lease was superseded")
             if copy_to_media:
+                if job.operation == "review_translate":
+                    self._backup_draft_subtitles(
+                        job, srt_path=srt_path, ass_path=ass_path
+                    )
                 copy_files_atomic(
                     (
                         (
@@ -7751,6 +8734,14 @@ class SubtitleOrchestrator:
         translation_path = Path(job.translation_path)
         srt_path = Path(job.srt_path)
         ass_path = Path(job.ass_path)
+        # Legacy recovery applies only to subtitles installed beside the media.
+        # Private draft artifacts must retain their unpublished status.
+        source = self.library.root / job.source_rel
+        if (
+            srt_path.resolve() != source.with_name(f"{source.stem}.ko.srt").resolve()
+            or ass_path.resolve() != source.with_name(f"{source.stem}.ko.ass").resolve()
+        ):
+            return None
         if not all(
             path.is_file()
             for path in (
@@ -7878,7 +8869,10 @@ class SubtitleOrchestrator:
         return published_job
 
     def _render(self, job: PipelineJob) -> None:
-        publish = job.operation not in {"draft_translate", "external_review"}
+        publish = (
+            job.operation != "external_review"
+            or job.options.get("replace_subtitles_after_review") is True
+        )
         self._render_artifacts(
             job,
             overwrite=(

@@ -217,8 +217,13 @@ class ReleaseConfigurationTests(unittest.TestCase):
         self.assertIn("TRANSCRIBER_NAME", compose)
         self.assertNotIn("STT_RUNTIME_ID", compose)
         self.assertIn("STT_API_TOKEN", compose)
-        self.assertIn("hybrid-model-cache:/models", compose)
-        self.assertIn("whisperjav-model-cache:/models", compose)
+        model_cache_mounts = [
+            line.strip()[2:]
+            for line in compose.splitlines()
+            if line.strip().startswith("- ") and line.strip().endswith(":/models")
+        ]
+        self.assertEqual(len(model_cache_mounts), 2)
+        self.assertEqual(len(set(model_cache_mounts)), 2)
         self.assertIn("TMPDIR: /tmp", compose)
         self.assertNotIn("MODEL_CACHE_PATH", compose)
         self.assertNotIn("MODEL_CACHE_PATH", example)
@@ -226,6 +231,7 @@ class ReleaseConfigurationTests(unittest.TestCase):
         self.assertNotIn("Dockerfile.web", compose)
         self.assertNotIn("Dockerfile.backend", compose)
         self.assertIn("HYBRID_TRANSCRIBER_ID=hybrid-node-01", example)
+        self.assertNotIn("ollama-vram-guard", compose)
 
     def test_compose_launcher_uses_the_calling_non_root_account(self) -> None:
         launcher = (ROOT / "scripts/compose.sh").read_text(encoding="utf-8")
@@ -252,6 +258,18 @@ class ReleaseConfigurationTests(unittest.TestCase):
         self.assertNotIn("depends_on:", web)
         self.assertNotIn("depends_on:", backend)
         self.assertIn("host.docker.internal:host-gateway", backend)
+        self.assertIn("OLLAMA_VRAM_GUARD_BASE_URL", backend)
+        self.assertIn("OLLAMA_VRAM_GUARD_TARGET_MODEL", backend)
+        self.assertIn("OLLAMA_VRAM_GUARD_DRAIN_TIMEOUT_SECONDS", backend)
+        self.assertIn(
+            "OLLAMA_VRAM_GUARD_BASE_URL: ${OLLAMA_VRAM_GUARD_BASE_URL:-}",
+            backend,
+        )
+        self.assertIn(
+            "OLLAMA_VRAM_GUARD_TARGET_MODEL: "
+            "${OLLAMA_VRAM_GUARD_TARGET_MODEL:-}",
+            backend,
+        )
         self.assertIn(
             "STT_BASE_URL: ${STT_BASE_URL:-}",
             backend,
@@ -266,7 +284,11 @@ class ReleaseConfigurationTests(unittest.TestCase):
         self.assertIn(
             "${DOCKER_HOST_BIND_ADDRESS:-172.17.0.1}", observability
         )
-        self.assertIn("- stt-app", observability)
+        self.assertIn("stt-app:", observability)
+        self.assertIn(
+            "ipv4_address: ${PROMETHEUS_STT_APP_IPV4:-172.24.0.4}",
+            observability,
+        )
         self.assertIn(
             "name: ${STT_APP_NETWORK:-stt-to-subtitle_app}",
             observability,
@@ -332,12 +354,12 @@ class ReleaseConfigurationTests(unittest.TestCase):
 
         self.assertIn('"translation",', public_phases)
 
-    def test_project_and_package_versions_are_6_0_0(self) -> None:
+    def test_project_and_package_versions_are_6_1_0(self) -> None:
         project = tomllib.loads(
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
-        self.assertEqual(project["project"]["version"], "6.0.0")
-        self.assertEqual(__version__, "6.0.0")
+        self.assertEqual(project["project"]["version"], "6.1.0")
+        self.assertEqual(__version__, "6.1.0")
 
 
 if __name__ == "__main__":

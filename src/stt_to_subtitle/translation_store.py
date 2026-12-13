@@ -31,6 +31,7 @@ class TranslationServer:
     checked_at: float | None
     created_at: float
     updated_at: float
+    workers_per_job: int = 1
 
 
 class TranslationServerGroupStore:
@@ -49,6 +50,7 @@ class TranslationServerGroupStore:
                     token TEXT NOT NULL DEFAULT '',
                     enabled INTEGER NOT NULL DEFAULT 1,
                     capacity INTEGER NOT NULL DEFAULT 1,
+                    workers_per_job INTEGER NOT NULL DEFAULT 1,
                     resource_group_id TEXT NOT NULL DEFAULT 'local-gpu',
                     thinking_enabled INTEGER NOT NULL DEFAULT 0,
                     builtin INTEGER NOT NULL DEFAULT 0,
@@ -62,7 +64,8 @@ class TranslationServerGroupStore:
                     CHECK (thinking_enabled IN (0, 1)),
                     CHECK (builtin IN (0, 1)),
                     CHECK (batch_preferred IN (0, 1)),
-                    CHECK (capacity BETWEEN 1 AND 8)
+                    CHECK (capacity BETWEEN 1 AND 8),
+                    CHECK (workers_per_job BETWEEN 1 AND 8)
                 );
 
                 CREATE UNIQUE INDEX IF NOT EXISTS
@@ -93,6 +96,18 @@ class TranslationServerGroupStore:
                 connection.execute(
                     "ALTER TABLE translation_servers ADD COLUMN "
                     "resource_group_id TEXT NOT NULL DEFAULT 'local-gpu'"
+                )
+            if "workers_per_job" not in columns:
+                connection.execute(
+                    "ALTER TABLE translation_servers ADD COLUMN "
+                    "workers_per_job INTEGER NOT NULL DEFAULT 1 "
+                    "CHECK (workers_per_job BETWEEN 1 AND 8)"
+                )
+                # The old capacity was the number of HTTP slots available to
+                # one file. Preserve that throughput for existing servers.
+                connection.execute(
+                    "UPDATE translation_servers SET workers_per_job = capacity, "
+                    "capacity = 1"
                 )
             connection.execute("DROP TABLE IF EXISTS translation_group_settings")
 
@@ -170,6 +185,7 @@ class TranslationServerGroupStore:
             ),
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
+            workers_per_job=int(row["workers_per_job"]),
         )
 
     def is_empty(self) -> bool:
@@ -198,10 +214,11 @@ class TranslationServerGroupStore:
             connection.execute(
                 """
                 INSERT INTO translation_servers (
-                    id, name, base_url, token, enabled, capacity, builtin,
+                    id, name, base_url, token, enabled, capacity,
+                    workers_per_job, builtin,
                     resource_group_id, batch_preferred, thinking_enabled,
                     created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, 1, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO NOTHING
                 """,
                 (
@@ -260,6 +277,7 @@ class TranslationServerGroupStore:
         token: str,
         enabled: bool,
         capacity: int,
+        workers_per_job: int = 1,
         server_id: str | None = None,
         batch_preferred: bool = False,
         thinking_enabled: bool = False,
@@ -283,10 +301,11 @@ class TranslationServerGroupStore:
             connection.execute(
                 """
                 INSERT INTO translation_servers (
-                    id, name, base_url, token, enabled, capacity, builtin,
+                    id, name, base_url, token, enabled, capacity,
+                    workers_per_job, builtin,
                     resource_group_id, batch_preferred, thinking_enabled, selected_model,
                     models_json, checked_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     resolved_id,
@@ -295,6 +314,7 @@ class TranslationServerGroupStore:
                     token,
                     int(enabled),
                     capacity,
+                    workers_per_job,
                     resource_group_id,
                     int(resolved_batch_preferred),
                     int(thinking_enabled),
@@ -319,6 +339,7 @@ class TranslationServerGroupStore:
         token: str,
         enabled: bool,
         capacity: int,
+        workers_per_job: int | None = None,
         thinking_enabled: bool | None = None,
         resource_group_id: str = "local-gpu",
     ) -> TranslationServer:
@@ -333,6 +354,7 @@ class TranslationServerGroupStore:
                     base_url = ?, token = ?, enabled = ?,
                     batch_preferred = CASE WHEN ? THEN batch_preferred ELSE 0 END,
                     capacity = ?,
+                    workers_per_job = COALESCE(?, workers_per_job),
                     resource_group_id = ?,
                     thinking_enabled = COALESCE(?, thinking_enabled),
                     updated_at = ?
@@ -348,6 +370,7 @@ class TranslationServerGroupStore:
                     int(enabled),
                     int(enabled),
                     capacity,
+                    workers_per_job,
                     resource_group_id,
                     (
                         int(thinking_enabled)
@@ -529,7 +552,8 @@ def migrate_legacy_translation_endpoints(
             "base_url": str(row["base_url"]),
             "token": str(row["token"]),
             "enabled": bool(row["enabled"]),
-            "capacity": int(row["capacity"]),
+            "capacity": 1,
+            "workers_per_job": int(row["capacity"]),
             "server_id": str(row["id"]),
             "batch_preferred": bool(row["batch_preferred"]),
             "models": models,

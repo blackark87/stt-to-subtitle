@@ -6,7 +6,6 @@ import type { ReactNode } from "react";
 import { Icon, type IconName } from "@/components/Icon";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
-/** design/templates/base.html (38dbb0d) 의 셸을 그대로 옮긴다. */
 const NAV: { href: string; icon: IconName; label: string }[] = [
   { href: "/", icon: "dashboard", label: "대시보드" },
   { href: "/media", icon: "folder", label: "미디어" },
@@ -21,44 +20,35 @@ export function AppShell({ children }: { children: ReactNode }) {
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">본문으로 건너뛰기</a>
-      <aside className="sidebar">
-        <Link className="brand" href="/">
-          <span className="brand-mark" aria-hidden>
-            <Icon name="captions" size={16} />
-          </span>
-          <span className="brand-copy">
-            <strong>STT</strong>
-            <small>to Subtitle</small>
-          </span>
-        </Link>
+      <header className="masthead">
+        <div className="masthead-inner">
+          <Link className="brand" href="/" aria-label="STT to Subtitle 홈">
+            <svg width="30" height="24" viewBox="0 0 30 24" fill="none" aria-hidden>
+              <path stroke="currentColor" strokeWidth="2" d="M2 8V3h8m10 0h8v5M2 16v5h8m10 0h8v-5" />
+              <path stroke="var(--accent)" strokeWidth="3" d="M6 10h6m2 0h10M6 15h12m2 0h4" />
+            </svg>
+            <span>STT <span>to</span> Subtitle</span>
+          </Link>
+          <nav className="primary-nav" aria-label="주요 메뉴">
+            {NAV.map((item) => {
+              const active =
+                item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                >
+                  <Icon name={item.icon} size={16} />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </nav>
 
-        <nav className="primary-nav" aria-label="주요 메뉴">
-          {NAV.map((item) => {
-            // 활성 표시는 aria-current 하나만 근거로 삼는다(N6).
-            const active =
-              item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                aria-current={active ? "page" : undefined}
-              >
-                <Icon name={item.icon} size={17} />
-                <span>{item.label}</span>
-              </Link>
-            );
-          })}
-        </nav>
-
-        {/* 3D 대시보드 전환. Next 라우터를 타지 않는 정적 페이지라 <a> 를 쓴다. */}
-        <div className="sidebar-foot">
           <ThemeToggle />
-          <a className="btn sec sm" href="/webgpu.html" style={{ width: "100%", justifyContent: "flex-start" }}>
-            <Icon name="dashboard" size={15} />
-            3D 대시보드
-          </a>
         </div>
-      </aside>
+      </header>
 
       <main className="frame" id="main-content">{children}</main>
     </div>

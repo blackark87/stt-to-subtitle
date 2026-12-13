@@ -35,6 +35,7 @@ function stateName(value: unknown): string {
   const legacy: Record<string, string> = {
     queued: "대기",
     audio_ready: "전사 대기",
+    vram_waiting: "VRAM 대기",
     transcribed: "번역 대기",
     translated: "자막 생성 대기",
     transcription_completed: "전사 완료",
@@ -60,7 +61,7 @@ export function jobTranslationMode(job: PipelineJob): TranslationMode {
 }
 
 export function jobStageLabel(job: PipelineJob): string {
-  const phase = asJobPhase(job.phase);
+  const phase = asJobPhase(job.display_phase ?? job.phase);
   if (phase !== "complete") return phase ? PHASE_LABEL[phase] : job.phase;
   if (job.operation === "translate" || job.operation === "full") {
     return jobTranslationMode(job) === "draft_only" ? "1차 번역" : "2차 번역";
@@ -276,6 +277,8 @@ function eventDescription(
     }
     case "transcription.remote_accepted":
       return `전사 서버 ${runtimeName(payload.runtime_id, runtimeNames)}에 작업이 접수되었습니다.`;
+    case "transcription.vram_waiting":
+      return "보호 대상 Ollama 모델이 내려가고 VRAM이 확보되기를 기다리고 있습니다.";
     case "transcription.reconnected":
       return `서비스 재시작 후 전사 서버 ${runtimeName(payload.runtime_id, runtimeNames)}의 작업에 다시 연결했습니다.`;
     case "transcription.runtime_failover":
@@ -315,13 +318,17 @@ function eventDescription(
     }
     case "translation.route.selected": {
       const executionMode = text(payload.execution_mode) === "batch" ? "배치" : "실시간";
+      if (payload.external_review === true) return `외부 검토 경로를 확정했습니다. 실행 방식은 ${executionMode}입니다.`;
       const draft = payload.draft_pass === false ? "생략" : "사용";
-      const review = payload.local_review_pass === true ? "사용" : "생략";
-      return `번역 경로를 확정했습니다. 실행 방식: ${executionMode} · 1차 번역: ${draft} · 2차 검수: ${review}`;
+      const review = (payload.review_pass ?? payload.local_review_pass) === true ? "사용" : "생략";
+      const route = payload.external_model === true ? "외부 모델" : payload.external_model === false ? "번역 서버" : "번역 경로";
+      return `${route} · ${executionMode} · 1차 번역 ${draft} · 2차 검수 ${review}`;
     }
     case "translation.pass.measured": {
       const pass = text(payload.pass);
-      const label = pass === "review"
+      const label = pass === "external_review"
+        ? "외부 검토를"
+        : pass === "review"
         ? "2차 번역 검수를"
         : pass === "draft"
           ? "1차 초벌 번역을"

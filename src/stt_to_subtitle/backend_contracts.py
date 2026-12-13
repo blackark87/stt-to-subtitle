@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+
+from .external_models import ExternalModelProvider
 
 
 JobOperation = Literal[
@@ -35,21 +37,54 @@ class JobIdsRequest(BaseModel):
 
 
 class TranslationSelectionRequest(JobIdsRequest):
+    model_config = ConfigDict(extra="forbid")
+
     prompt_category_id: str
     translation_mode: TranslationMode = "draft_only"
     target_stage: TranslationStage | None = None
-
-
-ExternalModelProvider = Literal[
-    "openrouter",
-    "bedrock",
-    "nvidia_build",
-]
+    provider: ExternalModelProvider | None = None
+    model: str | None = Field(default=None, min_length=1)
+    upstream_provider: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[a-z0-9][a-z0-9._/-]*$",
+    )
 
 
 class ExternalReviewSelectionRequest(JobIdsRequest):
+    model_config = ConfigDict(extra="forbid")
+
     provider: ExternalModelProvider
     model: str = Field(min_length=1)
+    replace_subtitles: bool = False
+
+
+class TranscriptReviewRequest(BaseModel):
+    provider: ExternalModelProvider
+    model: str = Field(min_length=1)
+    auto_apply_safe: bool = False
+    upstream_provider: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[a-z0-9][a-z0-9._/-]*$",
+    )
+
+
+class TranscriptReviewApplyRequest(BaseModel):
+    proposal_ids: list[str] = Field(min_length=1, max_length=20_000)
+    audio_confirmed: bool = False
+
+
+class TranscriptReviewAudioRequest(BaseModel):
+    proposal_id: str = Field(min_length=1, max_length=200)
+
+
+class TranscriptReviewSettingsRequest(BaseModel):
+    enabled: bool = False
+    provider: ExternalModelProvider = "openrouter"
+    model: str = Field(default="", max_length=512)
+    upstream_provider: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[a-z0-9][a-z0-9._/-]*$",
+    )
 
 
 class ExternalModelProfileRequest(BaseModel):
@@ -63,14 +98,41 @@ class ExternalModelSelectionRequest(BaseModel):
     model: str = Field(min_length=1)
 
 
+class OpenRouterRoutingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model: str = Field(min_length=1, max_length=512)
+    upstream_provider: str | None = Field(
+        max_length=128, pattern=r"^[a-z0-9][a-z0-9._/-]*$",
+    )
+    zdr: bool = Field(strict=True)
+
+
 class ReprocessRequest(BaseModel):
     operation: Literal["transcribe"]
     prompt_category_id: str | None = None
 
 
 class RestartTranslationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     prompt_category_id: str | None = None
     transcript_revision_id: str | None = None
+    model: str | None = Field(default=None, min_length=1)
+    upstream_provider: str | None = Field(
+        default=None, min_length=1, max_length=128,
+        pattern=r"^[a-z0-9][a-z0-9._/-]*$",
+    )
+
+
+class ReconfigureTranslationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt_selection: str | None = None
+    provider: ExternalModelProvider | None = None
+    model: str | None = None
+    restart_with_current_route: bool = False
+    use_translation_server: bool = False
 
 
 class ArtifactUpdateRequest(BaseModel):
@@ -106,6 +168,7 @@ class TranslationEndpointCreateRequest(BaseModel):
     token: str = ""
     enabled: bool = True
     capacity: int = Field(default=1, ge=1, le=8)
+    workers_per_job: int = Field(default=1, ge=1, le=8)
     resource_group_id: str = Field(default="local-gpu", min_length=1, max_length=80)
     thinking_enabled: bool = False
 
@@ -117,6 +180,7 @@ class TranslationEndpointUpdateRequest(BaseModel):
     clear_token: bool = False
     enabled: bool = True
     capacity: int = Field(default=1, ge=1, le=8)
+    workers_per_job: int = Field(default=1, ge=1, le=8)
     resource_group_id: str = Field(default="local-gpu", min_length=1, max_length=80)
     thinking_enabled: bool | None = None
 
@@ -127,6 +191,10 @@ class TranslationEndpointRoutingRequest(BaseModel):
 
 
 class TranslationServerModelRequest(BaseModel):
+    model: str = Field(min_length=1)
+
+
+class OllamaUnloadRequest(BaseModel):
     model: str = Field(min_length=1)
 
 
@@ -156,7 +224,7 @@ class TranscriberEndpointUpdateRequest(BaseModel):
 
 
 class SubtitleValidatorUpdateRequest(BaseModel):
-    provider: Literal["openai_compatible", "openrouter", "bedrock"]
+    provider: Literal["openai_compatible"]
     base_url: str = ""
     token: str | None = None
     clear_token: bool = False

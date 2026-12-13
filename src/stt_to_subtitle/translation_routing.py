@@ -55,6 +55,10 @@ REVIEW_PRIORITY_MESSAGE = (
 REVIEW_REQUEST_ATTEMPTS = 7
 
 
+class STTBarrierCancelled(RuntimeError):
+    """The transcription job stopped while translation requests drained."""
+
+
 def normalize_translation_url(value: str, setting: str = "base_url") -> str:
     normalized = value.strip().rstrip("/")
     parsed = urlsplit(normalized)
@@ -342,18 +346,26 @@ class BackendTranslationRouting:
                 )
         return unloaded
 
-    def engage_stt_hard_breaker(self) -> dict[str, Any]:
-        """Drain translation calls and unload Ollama before local STT starts."""
+    def engage_stt_request_barrier(
+        self,
+        *,
+        deadline: float,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Block configured routes and drain their active requests."""
+
         if not self.defaults.stt_hard_breaker_hosts:
-            return {"enabled": False, "unloaded_models": []}
+            return {"enabled": False, "hosts": []}
         blocked_keys = self._hard_blocked_server_keys()
-        deadline = (
-            time.monotonic()
-            + self.defaults.stt_hard_breaker_timeout_seconds
-        )
         with self._condition:
             self._hard_breaker_holders += 1
             while any(self._active_requests.get(key, 0) for key in blocked_keys):
+                if should_stop is not None and should_stop():
+                    self._hard_breaker_holders -= 1
+                    self._condition.notify_all()
+                    raise STTBarrierCancelled(
+                        "공유 번역 요청 대기 중 작업 중단이 요청되었습니다."
+                    )
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     self._hard_breaker_holders -= 1
@@ -362,6 +374,22 @@ class BackendTranslationRouting:
                         "공유 메모리 번역 요청이 끝나지 않아 전사를 차단했습니다."
                     )
                 self._condition.wait(timeout=min(1.0, remaining))
+        return {
+            "enabled": True,
+            "hosts": list(self.defaults.stt_hard_breaker_hosts),
+        }
+
+    def engage_stt_hard_breaker(self) -> dict[str, Any]:
+        """Drain translation calls and unload Ollama before local STT starts."""
+
+        barrier = self.engage_stt_request_barrier(
+            deadline=(
+                time.monotonic()
+                + self.defaults.stt_hard_breaker_timeout_seconds
+            )
+        )
+        if not barrier["enabled"]:
+            return {"enabled": False, "unloaded_models": []}
         try:
             unloaded = self._unload_ollama_models()
         except BaseException:
@@ -369,7 +397,7 @@ class BackendTranslationRouting:
             raise
         return {
             "enabled": True,
-            "hosts": list(self.defaults.stt_hard_breaker_hosts),
+            "hosts": barrier["hosts"],
             "unloaded_models": unloaded,
         }
 
@@ -427,6 +455,7 @@ class BackendTranslationRouting:
             "token_configured": bool(server.token),
             "enabled": server.enabled,
             "capacity": server.capacity,
+            "workers_per_job": server.workers_per_job,
             "resource_group_id": server.resource_group_id,
             "thinking_enabled": server.thinking_enabled,
             "builtin": server.builtin,
@@ -443,7 +472,7 @@ class BackendTranslationRouting:
             "available_slots": (
                 0
                 if routing_state != "available"
-                else max(0, server.capacity - running)
+                else max(0, server.capacity * server.workers_per_job - running)
             ),
         }
 
@@ -474,20 +503,23 @@ class BackendTranslationRouting:
     @staticmethod
     def _server_values(
         payload: Mapping[str, Any],
-    ) -> tuple[str, str, int, str]:
+    ) -> tuple[str, str, int, int, str]:
         name = str(payload.get("name", "")).strip()
         if not name or len(name) > 80:
             raise ValueError("번역 서버 이름은 1~80자여야 합니다.")
         base_url = normalize_translation_url(str(payload.get("base_url", "")))
         capacity = int(payload.get("capacity", 1))
         if not 1 <= capacity <= 8:
-            raise ValueError("번역 서버 동시 요청 수는 1~8이어야 합니다.")
+            raise ValueError("번역 서버 동시 작업 수는 1~8이어야 합니다.")
+        workers_per_job = int(payload.get("workers_per_job", 1))
+        if not 1 <= workers_per_job <= 8:
+            raise ValueError("작업당 번역 워커 수는 1~8이어야 합니다.")
         resource_group_id = str(
             payload.get("resource_group_id", "local-gpu")
         ).strip()
         if not resource_group_id or len(resource_group_id) > 80:
             raise ValueError("리소스 그룹 ID는 1~80자여야 합니다.")
-        return name, base_url, capacity, resource_group_id
+        return name, base_url, capacity, workers_per_job, resource_group_id
 
     def create_server(
         self,
@@ -495,7 +527,7 @@ class BackendTranslationRouting:
         payload: Mapping[str, Any],
     ) -> dict[str, Any]:
         resolved = translation_stage(stage)
-        name, base_url, capacity, resource_group_id = self._server_values(
+        name, base_url, capacity, workers_per_job, resource_group_id = self._server_values(
             payload
         )
         try:
@@ -505,6 +537,7 @@ class BackendTranslationRouting:
                 token=str(payload.get("token", "")),
                 enabled=bool(payload.get("enabled", True)),
                 capacity=capacity,
+                workers_per_job=workers_per_job,
                 resource_group_id=resource_group_id,
                 thinking_enabled=bool(
                     payload.get("thinking_enabled", False)
@@ -530,7 +563,7 @@ class BackendTranslationRouting:
         current = store.get(server_id)
         if current is None:
             raise ValueError("번역 서버를 찾을 수 없습니다.")
-        name, base_url, capacity, resource_group_id = self._server_values(
+        name, base_url, capacity, workers_per_job, resource_group_id = self._server_values(
             payload
         )
         token_value = payload.get("token")
@@ -545,6 +578,7 @@ class BackendTranslationRouting:
                 token=token,
                 enabled=bool(payload.get("enabled", True)),
                 capacity=capacity,
+                workers_per_job=workers_per_job,
                 resource_group_id=resource_group_id,
                 thinking_enabled=(
                     bool(payload["thinking_enabled"])
@@ -566,9 +600,6 @@ class BackendTranslationRouting:
     def delete_server(self, stage: str, server_id: str) -> None:
         resolved = translation_stage(stage)
         key = (resolved, server_id)
-        with self._lock:
-            if self._active_requests.get(key, 0):
-                raise ValueError("진행 중인 번역 요청이 있습니다.")
         if not self.stores[resolved].delete(server_id):
             raise ValueError("추가 번역 서버를 찾을 수 없습니다.")
         with self._lock:
@@ -666,9 +697,11 @@ class BackendTranslationRouting:
         candidates.sort(
             key=lambda server: (
                 statuses.get((resolved, server.id)) == "unavailable",
-                running.get((resolved, server.id), 0) >= server.capacity,
+                running.get((resolved, server.id), 0)
+                >= server.capacity * server.workers_per_job,
                 mode == "batch" and not server.batch_preferred,
-                running.get((resolved, server.id), 0) / server.capacity,
+                running.get((resolved, server.id), 0)
+                / (server.capacity * server.workers_per_job),
                 not server.builtin,
                 server.created_at,
             )
@@ -747,7 +780,37 @@ class BackendTranslationRouting:
                 ]
         else:
             usable = candidates
-        return max(1, min(8, sum(server.capacity for server in usable)))
+        return max(
+            1,
+            min(8, sum(server.capacity * server.workers_per_job for server in usable)),
+        )
+
+    def available_job_servers(
+        self, stage: str, mode: str
+    ) -> list[TranslationServer]:
+        resolved = translation_stage(stage)
+        with self._lock:
+            unavailable = {
+                server_id
+                for (server_stage, server_id), health in self._health.items()
+                if server_stage == resolved
+                and health.get("status") == "unavailable"
+            }
+            return [
+                server
+                for server in self._candidates(resolved, mode)
+                if server.id not in unavailable
+                and not (
+                    self._resource_groups is not None
+                    and self._resource_groups.is_exclusive(
+                        server.resource_group_id
+                    )
+                )
+                and not (
+                    resolved == "draft"
+                    and self._review_priority_active_locked(server)
+                )
+            ]
 
     @contextmanager
     def review_priority(self, mode: str) -> Iterator[None]:
@@ -864,7 +927,7 @@ class BackendTranslationRouting:
             ):
                 return False
             running = self._active_requests.get(key, 0)
-            if running >= server.capacity:
+            if running >= server.capacity * server.workers_per_job:
                 return False
             if stage == "draft" and self._review_host_holders.get(host, 0):
                 return False
@@ -957,6 +1020,7 @@ class BackendTranslationRouting:
         *,
         request_limiter: RequestConcurrencyLimiter | None = None,
         request_observer: RequestObserver | None = None,
+        preferred_server_id: str | None = None,
     ) -> requests.Response:
         resolved = translation_stage(stage)
         configured = self._configured_candidates(resolved, mode)
@@ -968,10 +1032,19 @@ class BackendTranslationRouting:
         attempted_ids: set[str] = set()
         deadline = time.monotonic() + self.defaults.read_timeout_seconds
         while len(attempted_ids) < len(configured):
+            if preferred_server_id is not None and not any(
+                server.id == preferred_server_id
+                for server in self.available_job_servers(resolved, mode)
+            ):
+                raise TranslationDeferred("배정된 번역 서버를 사용할 수 없어 대기합니다.")
             candidates = [
                 server
                 for server in self._candidates(resolved, mode)
                 if server.id not in attempted_ids
+                and (
+                    preferred_server_id is None
+                    or server.id == preferred_server_id
+                )
             ]
             if not candidates:
                 if (
@@ -1057,6 +1130,10 @@ class BackendTranslationRouting:
                     mode,
                     server.id,
                 )
+                if preferred_server_id is not None:
+                    raise TranslationDeferred(
+                        "배정된 번역 서버가 응답하지 않아 대기합니다."
+                    )
                 continue
             finally:
                 self._release_request_slot(resolved, server)
@@ -1066,6 +1143,16 @@ class BackendTranslationRouting:
                 if last_response is not None:
                     last_response.close()
                 return response
+            if preferred_server_id is not None and response.status_code >= 500:
+                response.close()
+                with self._lock:
+                    self._health[key] = {
+                        "status": "unavailable",
+                        "message": "번역 서버가 오류 응답을 반환했습니다.",
+                    }
+                raise TranslationDeferred(
+                    "배정된 번역 서버가 응답하지 않아 대기합니다."
+                )
             if last_response is not None:
                 last_response.close()
             last_response = response

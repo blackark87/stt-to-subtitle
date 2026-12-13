@@ -9,6 +9,10 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, StreamingResponse
 
 from .backend_common import public_value, service_from_request
+from .backend_config import group_multipart_media
+from .job_state import JobPhase, JobState, display_phase_for_job
+from .job_store import MediaJobHistory, PipelineJob
+from .job_workflow import workflow_primary_path, workflow_root_id
 from .media_display import decorate_media_listing, flatten_media_display_folders
 from .media_preview import (
     guess_media_type,
@@ -18,69 +22,181 @@ from .media_preview import (
     srt_to_webvtt,
 )
 from .subtitle_validation import parse_subtitle, render_webvtt
-from .backend_config import group_multipart_media
 
 
 router = APIRouter(prefix="/api/v1/media")
 
 
+def _current_stages(
+    jobs: list[PipelineJob],
+) -> tuple[PipelineJob | None, list[PipelineJob]]:
+    """Use the current transcription revision and its linked translation jobs."""
+    candidates = [
+        job for job in jobs
+        if not job.is_test and not job.options.get("comparison_id")
+        and job.operation != "extract"
+    ]
+    transcription = max(
+        (job for job in candidates if job.operation in {"transcribe", "full"}),
+        key=lambda job: job.created_at,
+        default=None,
+    )
+    if transcription:
+        candidates = [
+            job for job in candidates
+            if job.created_at >= transcription.created_at and not (
+                job.operation == "draft_translate"
+                and transcription.transcript_revision_id
+                and job.options.get("input_transcript_revision_id")
+                and job.options["input_transcript_revision_id"]
+                != transcription.transcript_revision_id
+            )
+        ]
+        jobs_by_id = {job.id: job for job in candidates}
+        # Orphaned descendants may reference a different run or an older revision.
+        candidates = [
+            job for job in candidates
+            if workflow_root_id(job, jobs_by_id) == transcription.id
+            or not job.options.get("pipeline_parent_job_id")
+        ]
+    path = workflow_primary_path(candidates)
+    translations = [
+        job for job in path
+        if job.operation != "transcribe"
+        and job.phase not in {JobPhase.EXTRACTION, JobPhase.TRANSCRIPTION}
+    ]
+    return transcription, translations
+
+
+def _media_status(
+    source: Path, media: dict[str, Any], history: MediaJobHistory,
+) -> dict[str, Any]:
+    transcription, translations = _current_stages(history.jobs)
+    transcribed = bool(
+        transcription and (
+            transcription.state == JobState.DONE or transcription in translations
+        )
+    )
+    publication_id = history.publication_job_id
+    if not publication_id:
+        # Before publication records, only an output beside the media was public.
+        publication_id = next((
+            job.id for job in history.jobs
+            if job.status == "completed" and (
+                job.srt_path == str(source.with_suffix(".ko.srt"))
+                or job.ass_path == str(source.with_suffix(".ko.ass"))
+            )
+        ), None)
+    formats = media["localized_subtitle_formats"]
+    missing = [
+        extension for extension in ("srt", "ass")
+        if publication_id and extension not in formats
+    ]
+    has_system_subtitle = bool(publication_id and formats)
+    publication_status = "none"
+    if publication_id:
+        publication_status = "missing" if missing else "published"
+    latest_result = next((
+        job for job in reversed(translations) if job.state == JobState.DONE
+    ), None)
+    unpublished_id = None
+    if latest_result and (
+        latest_result.id != publication_id or history.has_newer_generation
+    ):
+        unpublished_id = latest_result.id
+    return {
+        "latest_transcription_job_id": transcription.id if transcription else None,
+        "latest_transcription_job_status": transcription.status if transcription else None,
+        "latest_transcription_job_state": transcription.state if transcription else None,
+        "has_completed_transcription": transcribed,
+        "translation_stages": [
+            {
+                "job_id": job.id,
+                "phase": display_phase_for_job(job.phase, job.operation, job.options),
+                "state": job.state,
+            }
+            for job in translations
+        ],
+        "has_system_subtitle": has_system_subtitle,
+        "has_untracked_subtitle": bool(formats and not publication_id),
+        "latest_subtitle_job_id": publication_id if has_system_subtitle else None,
+        "publication_job_id": publication_id,
+        "publication_status": publication_status,
+        "missing_subtitle_formats": missing,
+        "unpublished_job_id": unpublished_id,
+    }
+
+
+def _summarize_parts(
+    media: dict[str, Any], parts: list[dict[str, Any]], jobs: dict[str, PipelineJob],
+) -> None:
+    """Keep card-level fields for existing clients. Each part has its own stages."""
+    for key in ("has_system_subtitle", "has_completed_transcription"):
+        media[key] = all(part[key] for part in parts)
+    for key in ("has_untracked_subtitle", "can_start_transcription"):
+        media[key] = any(part[key] for part in parts)
+    blockers = {part["transcription_registration_blocker"] for part in parts}
+    media["transcription_registration_blocker"] = next((
+        key for key in (None, "existing_job", "completed", "output_exists")
+        if key in blockers
+    ), None)
+    statuses = {part["publication_status"] for part in parts}
+    if "missing" in statuses:
+        media["publication_status"] = "missing"
+    else:
+        media["publication_status"] = parts[0]["publication_status"] if len(statuses) == 1 else "partial"
+    media["missing_subtitle_formats"] = [
+        extension for extension in ("srt", "ass")
+        if any(extension in part["missing_subtitle_formats"] for part in parts)
+    ]
+    for key in ("latest_transcription_job_id", "latest_subtitle_job_id"):
+        latest = max(
+            (jobs[part[key]] for part in parts if part[key]),
+            key=lambda job: (job.status_updated_at, job.created_at),
+            default=None,
+        )
+        media[key] = latest.id if latest else None
+    if not media["has_system_subtitle"]:
+        media["latest_subtitle_job_id"] = None
+    transcription = jobs.get(media["latest_transcription_job_id"])
+    media["latest_transcription_job_status"] = (
+        transcription.status if transcription else None
+    )
+    media["latest_transcription_job_state"] = (
+        transcription.state if transcription else None
+    )
+
+
 def _decorate_subtitle_provenance(
     service: Any,
-    listing: dict[str, object],
-) -> dict[str, object]:
-    """Attach system-subtitle ownership without treating sidecars as jobs."""
-    publications = {
-        str(item["source_rel"]): item
-        for item in service.store.list_subtitle_publications()
+    listing: dict[str, Any],
+) -> dict[str, Any]:
+    files = listing["files"]
+    histories = service.store.media_job_history({
+        part["path"] for media in files for part in media.get("parts", [media])
+    })
+    latest_jobs = {
+        source: history.jobs[0] for source, history in histories.items() if history.jobs
     }
-    completed_jobs = service.store.latest_completed_subtitle_jobs()
-    files: list[dict[str, object]] = []
-    for raw_media in listing.get("files", ()):
-        if not isinstance(raw_media, dict):
-            continue
-        media = dict(raw_media)
-        raw_paths = media.get("paths")
-        source_paths = (
-            [str(path) for path in raw_paths]
-            if isinstance(raw_paths, list)
-            else [str(media.get("path", ""))]
-        )
-        candidates: list[tuple[float, str]] = []
-        for source_rel in source_paths:
-            publication = publications.get(source_rel)
-            if publication is not None:
-                candidates.append(
-                    (
-                        float(
-                            publication.get("published_at")
-                            or publication.get("created_at")
-                            or 0
-                        ),
-                        str(publication["job_id"]),
-                    )
-                )
-                continue
-            legacy_job = completed_jobs.get(source_rel)
-            if legacy_job is not None:
-                candidates.append(
-                    (
-                        float(legacy_job.updated_at),
-                        str(legacy_job.id),
-                    )
-                )
-        has_localized_subtitle = bool(media.get("has_subtitle"))
-        has_system_subtitle = has_localized_subtitle and bool(candidates)
-        media["has_system_subtitle"] = has_system_subtitle
-        media["has_untracked_subtitle"] = (
-            has_localized_subtitle and not candidates
-        )
-        media["latest_subtitle_job_id"] = (
-            max(candidates)[1]
-            if has_system_subtitle
-            else None
-        )
-        files.append(media)
-    return {**listing, "files": files}
+    jobs = {job.id: job for history in histories.values() for job in history.jobs}
+    for media in files:
+        parts = media.get("parts", [media])
+        for part in parts:
+            source = part["path"]
+            part.update(_media_status(
+                service.library.root / source, part, histories[source],
+            ))
+            blocker = service.job_source_registration_blocker(
+                source,
+                force_overwrite=False,
+                operation="transcribe",
+                latest_jobs=latest_jobs,
+            )
+            part["can_start_transcription"] = blocker is None
+            part["transcription_registration_blocker"] = blocker
+        if "parts" in media:
+            _summarize_parts(media, parts, jobs)
+    return listing
 
 
 @router.get("")

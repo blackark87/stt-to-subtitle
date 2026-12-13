@@ -1,7 +1,7 @@
 # STT-to-Subtitle 백엔드 리팩터링 분석 보고서
 
 - 작성일: 2026-08-26
-- 분석 범위: 웹 오케스트레이터, 전사 Runtime API, 작업 저장소, 외부 서비스 연동, 산출물 처리, 2D/3D 대시보드용 상태 집계
+- 분석 범위: 웹 오케스트레이터, 전사 Runtime API, 작업 저장소, 외부 서비스 연동, 산출물 처리, 대시보드용 상태 집계
 - 기준 버전: 현재 작업 트리의 `4.0.0`
 
 ### 구현 진행 상태
@@ -10,7 +10,7 @@
 
 | 항목 | 반영 상태 | 남은 범위 |
 |---|---|---|
-| 작업 상태 계약 | `phase/state/reason_code/attempt` 영속 컬럼과 레거시 마이그레이션, 명시적 `stopped/user_stop`, 2D·3D·목록 공통 상태 집계, 단계+상태 결합 필터, 구조화 전이 이벤트 | 스케줄러의 레거시 `status` 제거·DB 전이 제약 |
+| 작업 상태 계약 | `phase/state/reason_code/attempt` 영속 컬럼과 레거시 마이그레이션, 명시적 `stopped/user_stop`, 대시보드·목록 공통 상태 집계, 단계+상태 결합 필터, 구조화 전이 이벤트 | 스케줄러의 레거시 `status` 제거·DB 전이 제약 |
 | 번역 LLM circuit | 별도 서버 시작 없이 대기 작업 dispatch, 요청 3회 실패 시 현재 작업만 중단하고 뒤 작업 보존, 번역 작업 재시도로 circuit 복구, dependency state·reason 영속화, background probe 제거, 요청 attempt·결과·소요 시간 계측 | 실환경 장애 복구 검증 |
 | 외부 자막 | 같은 stem의 SRT/VTT/ASS 탐지, `외부 자막` 표시, 기본 WebVTT 재생 | 증분 asset/revision catalog·사용자별 재생 선택 |
 | 로컬 비교 | 시간 중첩 정렬, coverage·문장 유사도·경계 오차, 파일 해시별 SQLite 결과, 완료·실패 계측 | generation/publication FK·검증 알고리즘 version migration |
@@ -39,7 +39,7 @@
 2. 언어 모델 circuit과 마지막 상태·사유를 영속화했다. 설정이 유효하면 별도 시작 명령 없이 대기 작업을 dispatch하고, 연결 실패가 확정되면 `lost`를 복원해 작업 재시도 전까지 뒤 작업을 보존한다.
 3. 웹 프로세스 재시작 시 실행 중 작업을 단계별로 reconcile한다. 원격 STT는 기존 ID에 재연결하고 ID가 유실됐으면 동일 멱등 키로 재제출한다. 번역 LLM은 자동 호출하지 않고 체크포인트를 대기로 복원하며, 실행 중이던 generation·batch attempt는 `interrupted`로 확정한다.
 4. 사용자 정지는 신규 작업에서 명시적 `stopped/user_stop`으로 저장한다. 기존 한국어 오류 문구 판별은 과거 DB를 한 번 마이그레이션할 때만 사용한다.
-5. 2D 대시보드, 3D 대시보드, 작업 목록은 영속 `state`를 공통 원천으로 사용하고 작업 목록은 `phase + state` 결합 필터를 지원한다.
+5. 대시보드와 작업 목록은 영속 `state`를 공통 원천으로 사용하고 작업 목록은 `phase + state` 결합 필터를 지원한다.
 6. 전사 중지는 원격 STT cancel API를 호출하고 `cancelled` 확인 뒤 웹 작업을 `stopped/user_stop`으로 확정한다. WhisperX/JAV는 process group을 종료하고 Kotoba는 청크 경계에서 협력적으로 중지한다.
 7. 번역 결과는 generation·batch·segment 단위로 DB에 저장되고 JSON을 재생성할 수 있다. 실행 작업은 worker lease를 원자적으로 claim하고 heartbeat로 연장하며, 시작 복구는 유효한 다른 소유자의 lease를 건드리지 않고 만료된 작업만 회수한다. 번역 batch·완료 갱신은 현재 활성 generation attempt에서만 허용해 복구 전 worker의 늦은 쓰기를 거부한다.
 8. 프롬프트 본문 변경은 immutable prompt revision을 만들고 작업 snapshot과 translation generation이 해당 revision을 고정 참조한다. 프롬프트를 바꾼 재번역과 직접 편집은 별도 translation generation으로 보존하며, SRT/ASS도 generation별 보존·재게시할 수 있다.
@@ -71,7 +71,7 @@ flowchart LR
     W --> L[OpenAI 호환 번역 API]
     W --> R[SRT / ASS 렌더링]
     W --> M[(미디어·작업 산출물)]
-    W --> P[2D·3D·작업 목록 Projection]
+    W --> P[대시보드·작업 목록 Projection]
 ```
 
 주요 책임은 다음 파일에 집중되어 있다.
@@ -103,7 +103,7 @@ flowchart LR
 - `blocked`가 외부 서비스 장애인지, 프로세스 재시작인지, 사용자 정지인지 구조적으로 구분되지 않는다.
 - 대시보드가 오류 문구를 비교해 `stopped`를 추론한다.
 - 단계별 필터와 상태별 필터가 직교하지 않는다.
-- 새 상태를 추가할 때 저장소, 오케스트레이터, 목록, 2D, 3D를 각각 수정해야 한다.
+- 새 상태를 추가할 때 저장소, 오케스트레이터, 목록, 대시보드를 각각 수정해야 한다.
 - 잘못된 상태 전이를 DB 수준이나 도메인 수준에서 차단하지 못한다.
 
 ### 3.2 권장 모델
@@ -533,7 +533,7 @@ subtitle_validations(
 - 결과에는 provider/model/prompt version을 남기되 API token은 저장하지 않는다.
 - 상용 LLM 평가는 비결정적 참고 결과이므로 pass/fail의 단독 원장으로 사용하지 않고 로컬 지표와 사람이 함께 확인한다.
 
-## 10. 2D·3D 대시보드와 작업 목록 Projection
+## 10. 대시보드와 작업 목록 Projection
 
 백엔드는 화면별 문구나 배치에 맞춘 상태 재분류 대신 공통 projection을 제공해야 한다.
 
@@ -563,8 +563,7 @@ subtitle_validations(
 - 외부 자막 존재는 전체 작업의 `완료`나 번역 단계 `done`에 합산하지 않는다. 미디어 자산 상태에 `external_subtitle=true`로 별도 노출한다.
 - 선택하지 않은 번역 단계는 추출 전용 작업에 노출하지 않는다.
 - 목록 필터는 `operation`, `phase`, `state`, `reason_code`를 독립 query parameter로 처리한다.
-- 2D, 3D, 작업 목록은 같은 projection service와 filter parser를 사용한다.
-- 3D는 수백 건을 개별 객체로 만들지 않는다. 진행 작업은 개별 표시할 수 있으나 대기·중단·중지·실패·완료는 count와 제한된 sample을 가진 구역·랙·슬롯으로 집계한다.
+- 대시보드와 작업 목록은 같은 projection service와 filter parser를 사용한다.
 - legend는 가능한 모든 조합을 나열하지 않고 현재 결과에 존재하는 상태와 수만 표시한다.
 
 권장 응답 DTO:
@@ -710,7 +709,7 @@ src/stt_to_subtitle/
 │   ├── dependency_circuit.py # manual_retry/automatic 복구 모드
 │   └── commercial_validator.py
 ├── projections/
-│   └── job_projection.py     # 목록·2D·3D 공통 집계
+│   └── job_projection.py     # 목록·대시보드 공통 집계
 └── web/
     └── routes/
         ├── dashboard.py
@@ -732,7 +731,7 @@ src/stt_to_subtitle/
 - 공통 projection과 phase/state 필터 도입
 - transcript revision·translation generation·subtitle publication의 식별자와 관계 정의
 
-완료 기준: 같은 fixture에서 작업 목록·2D·3D의 상태 수와 filter URL 결과가 동일하다.
+완료 기준: 같은 fixture에서 작업 목록·대시보드의 상태 수와 filter URL 결과가 동일하다.
 
 ### 2단계 — 장애 전파 차단(P0)
 
@@ -795,7 +794,7 @@ src/stt_to_subtitle/
 8. pause와 batch 완료가 동시에 발생해도 번역 ID가 중복·유실되지 않는지 확인
 9. 체크포인트의 model/prompt/source hash가 바뀌면 기존 부분 번역을 재사용하지 않는지 확인
 10. WAV 생성, SRT 교체, ASS 교체, manifest 기록, DB 완료 갱신 각 지점의 강제 종료 복구 확인
-11. 동일 데이터에 대해 목록·2D·3D의 상태 수, sample 수, filter 결과가 일치하는지 확인
+11. 동일 데이터에 대해 목록·대시보드의 상태 수, sample 수, filter 결과가 일치하는지 확인
 12. 레거시 사용자 정지 데이터가 `stopped/user_stop`으로 정확히 마이그레이션되는지 확인
 13. 변경된 런타임 토큰이 예외·이벤트·로그에서 마스킹되는지 확인
 14. 잘못된 상태 전이와 중복 worker claim이 거부되는지 확인

@@ -14,6 +14,7 @@ FILE_SORTS = {
     "filename",
     "created_desc",
     "modified_desc",
+    "modified_asc",
     "nfo_title",
     "nfo_release_desc",
 }
@@ -51,6 +52,13 @@ def _sort_media_files(files: list[dict[str, object]], file_sort: str) -> None:
         files.sort(
             key=lambda media: (
                 -_timestamp(media.get("modified_at")),
+                str(media.get("name", "")).casefold(),
+            )
+        )
+    elif file_sort == "modified_asc":
+        files.sort(
+            key=lambda media: (
+                _timestamp(media.get("modified_at")),
                 str(media.get("name", "")).casefold(),
             )
         )

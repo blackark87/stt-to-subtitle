@@ -19,27 +19,6 @@ NEEDS_BACKEND = {
 #  - GPU 전력/온도 한계: gpu_monitoring 이 쿼리하지 않는다 (POWER_MGMT_LIMIT, SLOWDOWN_TEMP 미수집).
 #  - "하이브리드" 라는 모델: WhisperX 1차 + Kotoba 재디코딩 교체 구조라 그런 모델은 없다.
 
-# 2026-08-25 운영 중인 stt.blackark.xyz 에서 직접 확인한 실제 미디어 트리다.
-# 개수는 눈으로 센 것만 적는다 — 확인하지 못한 칸은 None 으로 둔다.
-#   /media
-#     ├ AV/japan          배우 디렉터리 449개 → 그 아래 타이틀 폴더 → 파일
-#     ├ AV/west, AV/unclassified
-#     ├ Drama, ETC, Movie, Sports
-#     └ Variety           타이틀 폴더 3개 + 폴더 없이 놓인 파일 12개
-# 카테고리마다 깊이가 다르다는 것이 핵심이다. 균일한 트리로 가정하면 안 된다.
-MEDIA_TREE = [
-    {"path": "AV/japan", "shape": "actor", "dirs": 449,
-     "note": "배우 → 타이틀 → 파일. 미디어 루트에서 가장 큰 구역이다."},
-    {"path": "AV/west", "shape": "actor", "dirs": None},
-    {"path": "AV/unclassified", "shape": "flat", "dirs": None},
-    {"path": "Drama", "shape": "title", "dirs": None},
-    {"path": "ETC", "shape": "title", "dirs": None},
-    {"path": "Movie", "shape": "title", "dirs": None},
-    {"path": "Sports", "shape": "title", "dirs": None},
-    {"path": "Variety", "shape": "mixed", "dirs": 3, "files": 12,
-     "note": "타이틀 폴더와 낱개 파일이 같은 자리에 섞여 있다."},
-]
-
 REMOTE_SERVERS = {
     "configured": True,
     "stt_base_url": "http://192.168.1.20:8100",
@@ -234,7 +213,6 @@ CONTEXT = {
     "queue": QUEUE,
     "queue_rest": QUEUE_REST,
     "stopped_rest": STOPPED_REST,
-    "media_tree": MEDIA_TREE,
     "queue_eta": QUEUE_ETA,
     "gpu": GPU,
     "actor_progress": ACTOR_PROGRESS,

@@ -1,0 +1,92 @@
+name: ${TRANSCRIBER_PROJECT_NAME:-stt-transcribers}
+
+x-transcriber-common: &transcriber-common
+  platform: linux/amd64
+  user: "${TRANSCRIBER_PUID:-1000}:${TRANSCRIBER_PGID:-1000}"
+  init: true
+  restart: unless-stopped
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  environment: &transcriber-environment
+    HF_TOKEN: ${HF_TOKEN:?HF_TOKEN must be set}
+    STT_API_TOKEN: ${STT_API_TOKEN:-}
+    STT_HOST: 0.0.0.0
+    STT_PORT: 8100
+    STT_STATE_DIR: /var/lib/transcriber/state
+    STT_WORK_DIR: /var/lib/transcriber/work
+    STT_DEVICE: ${STT_DEVICE:-cuda}
+    STT_DIARIZATION_DEVICE: ${STT_DIARIZATION_DEVICE:-cuda}
+    STT_BATCH_SIZE: ${STT_BATCH_SIZE:-8}
+    WHISPERX_BATCH_SIZE: ${WHISPERX_BATCH_SIZE:-8}
+    STT_THREADS: ${STT_THREADS:-8}
+    STT_MODEL_IDLE_TIMEOUT_SECONDS: ${STT_MODEL_IDLE_TIMEOUT_SECONDS:-900}
+    HF_HOME: /models/huggingface
+    PYANNOTE_CACHE: /models/pyannote
+    TORCH_HOME: /models/torch
+    WHISPERX_CACHE_DIR: /models/whisperx
+    TMPDIR: /tmp
+    WHISPERX_MODEL: ${WHISPERX_MODEL:-large-v3}
+    WHISPERX_LANGUAGE: ${WHISPERX_LANGUAGE:-ja}
+    WHISPERX_COMPUTE_TYPE: ${WHISPERX_COMPUTE_TYPE:-float16}
+    NVIDIA_VISIBLE_DEVICES: ${NVIDIA_VISIBLE_DEVICES:-all}
+  tmpfs:
+    - /tmp:size=1g,mode=1777
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+
+services:
+  hybrid:
+    <<: *transcriber-common
+    profiles: [hybrid]
+    image: ${TRANSCRIBER_HYBRID_IMAGE:-stt-to-subtitle-transcriber-hybrid:py311-cuda-v1}
+    build:
+      context: ${WORKSPACE:-.}
+      dockerfile: Dockerfile.model-runtime
+      target: hybrid
+      args:
+        APP_UID: ${TRANSCRIBER_PUID:-1000}
+        APP_GID: ${TRANSCRIBER_PGID:-1000}
+    ports:
+      - "${HYBRID_BIND_ADDRESS:-0.0.0.0}:${HYBRID_PORT:-8100}:8100"
+    environment:
+      <<: *transcriber-environment
+      TRANSCRIBER_ID: ${HYBRID_TRANSCRIBER_ID:-hybrid}
+      TRANSCRIBER_NAME: ${HYBRID_TRANSCRIBER_NAME:-Hybrid Transcriber}
+    volumes:
+      - hybrid-state:/var/lib/transcriber/state
+      - /data/homelab/work/stt-transcribers/hybrid:/var/lib/transcriber/work
+      - /data/homelab/models/stt-transcribers/hybrid:/models
+
+  whisperjav:
+    <<: *transcriber-common
+    profiles: [whisperjav]
+    image: ${TRANSCRIBER_WHISPERJAV_IMAGE:-stt-to-subtitle-transcriber-whisperjav:py311-cuda-v1}
+    build:
+      context: ${WORKSPACE:-.}
+      dockerfile: Dockerfile.model-runtime
+      target: whisperjav
+      args:
+        APP_UID: ${TRANSCRIBER_PUID:-1000}
+        APP_GID: ${TRANSCRIBER_PGID:-1000}
+    ports:
+      - "${WHISPERJAV_BIND_ADDRESS:-0.0.0.0}:${WHISPERJAV_PORT:-8101}:8100"
+    environment:
+      <<: *transcriber-environment
+      TRANSCRIBER_ID: ${WHISPERJAV_TRANSCRIBER_ID:-whisperjav}
+      TRANSCRIBER_NAME: ${WHISPERJAV_TRANSCRIBER_NAME:-WhisperJAV Transcriber}
+    volumes:
+      - whisperjav-state:/var/lib/transcriber/state
+      - /data/homelab/work/stt-transcribers/whisperjav:/var/lib/transcriber/work
+      - /data/homelab/models/stt-transcribers/whisperjav:/models
+
+volumes:
+  hybrid-state:
+  whisperjav-state:

@@ -144,7 +144,7 @@ export default function MetricsPage() {
     bucket: row.media_duration_bucket_minutes,
     mediaAverage: row.media_average_seconds,
     contextLabel: "번역 단계",
-    context: row.pass === "draft" ? "초벌 번역" : "검증 번역",
+    context: { draft: "1차 번역", review: "2차 번역", external_review: "외부 검토" }[row.pass],
     sampleCount: row.sample_count,
     average: row.active_average_seconds,
     p50: row.active_p50_seconds,
@@ -160,42 +160,34 @@ export default function MetricsPage() {
     <>
       <LoadingOverlay active={refreshing} message="처리 시간 통계를 불러오는 중입니다" />
       <header className="topbar">
-        <div className="page-title"><h1>처리 시간 통계</h1><p>영상 길이 구간별 전사·번역 소요 시간을 비교합니다.</p></div>
+        <h1>처리 시간 통계</h1>
+        <label className="compact-field metrics-window">
+          <span>조회 기간</span>
+          <select className="ctl" value={windowDays} onChange={(event) => setWindowDays(Number(event.target.value))}>
+            {WINDOW_OPTIONS.map((days) => <option value={days} key={days}>최근 {days}일</option>)}
+          </select>
+        </label>
         <span className="topbar-spacer" />
         <Freshness status={status} updatedAt={updatedAt} error={error} refreshing={refreshing} />
         <button type="button" className="btn sec" disabled={refreshing} onClick={() => void refresh()}><Icon name="refresh" size={14} />새로고침</button>
       </header>
 
       <div className="content metrics-content">
-        <section className="card">
-          <div className="card-body metrics-toolbar">
-            <div className="metrics-note">
-              <strong>완료된 작업의 실제 처리 시간</strong>
-              <p>영상 길이는 가장 가까운 15분 구간으로 묶습니다. 전사는 서버별로, 번역은 전체·초벌·검증 단계별로 구분합니다.</p>
-              {excluded > 0 ? <small>실패·중지·차단 표본 {excluded}건은 완료 통계에서 제외했습니다.</small> : null}
-            </div>
-            <label className="compact-field metrics-window">
-              <span>조회 기간</span>
-              <select className="ctl" value={windowDays} onChange={(event) => setWindowDays(Number(event.target.value))}>
-                {WINDOW_OPTIONS.map((days) => <option value={days} key={days}>최근 {days}일</option>)}
-              </select>
-            </label>
-          </div>
-        </section>
+        <p className="metrics-note">영상 길이를 15분 단위로 묶어 완료된 작업의 소요 시간을 비교합니다.</p>
 
         {!data && status === "error" ? (
           <section className="card"><div className="empty-state"><strong>통계를 불러오지 못했습니다</strong><span>{error ?? "Backend 연결을 확인하세요."}</span></div></section>
         ) : (
           <>
             <section className="summary-grid metrics-summary" aria-label="처리 시간 표본 요약">
-              <article className="summary-card"><span>전사 완료 표본</span><strong>{transcriptionSamples}</strong><small>전사 서버별 집계</small></article>
-              <article className="summary-card"><span>번역 완료 표본</span><strong>{translationSamples}</strong><small>전체 번역 시간</small></article>
-              <article className="summary-card"><span>단계별 번역 표본</span><strong>{passSamples}</strong><small>초벌·검증 활성 시간</small></article>
-              <article className={excluded > 0 ? "summary-card attention" : "summary-card"}><span>완료 제외 표본</span><strong>{excluded}</strong><small>실패·중지·차단</small></article>
+              <article className="summary-card"><span>전사 완료 표본</span><strong>{transcriptionSamples}</strong></article>
+              <article className="summary-card"><span>번역 완료 표본</span><strong>{translationSamples}</strong></article>
+              <article className="summary-card"><span>단계별 번역 표본</span><strong>{passSamples}</strong></article>
+              <article className={excluded > 0 ? "summary-card attention" : "summary-card"}><span>실패·중지·차단</span><strong>{excluded}</strong></article>
             </section>
             <MetricsSection title="전사 소요 시간" subtitle="영상 구간 × 전사 서버" rows={transcriptionRows} emptyTitle="완료된 전사 표본이 없습니다" emptyText="선택한 기간에 측정된 전사 작업이 쌓이면 여기에 표시됩니다." />
-            <MetricsSection title="번역 전체 소요 시간" subtitle="초벌 시작부터 검증 완료까지" rows={translationRows} emptyTitle="완료된 번역 표본이 없습니다" emptyText="선택한 기간에 완료된 번역 작업이 쌓이면 여기에 표시됩니다." />
-            <MetricsSection title="번역 단계별 활성 시간" subtitle="병렬 요청이 겹친 시간은 한 번만 계산" rows={passRows} emptyTitle="단계별 번역 표본이 없습니다" emptyText="새 번역 작업부터 초벌·검증 시간이 기록됩니다." />
+            <MetricsSection title="번역 전체 소요 시간" subtitle="번역 시작부터 완료까지" rows={translationRows} emptyTitle="완료된 번역 표본이 없습니다" emptyText="선택한 기간에 완료된 번역 작업이 쌓이면 여기에 표시됩니다." />
+            <MetricsSection title="번역과 외부 검토 활성 시간" subtitle="병렬 요청이 겹친 시간은 한 번만 계산" rows={passRows} emptyTitle="단계별 번역 표본이 없습니다" emptyText="1차·2차 번역과 외부 검토 시간을 각각 기록합니다." />
           </>
         )}
       </div>

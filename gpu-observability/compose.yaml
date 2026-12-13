@@ -38,9 +38,10 @@ services:
     security_opt:
       - no-new-privileges:true
     networks:
-      - monitoring
+      monitoring:
       # Scrape backend metrics over the application's private Docker network.
-      - stt-app
+      stt-app:
+        ipv4_address: ${PROMETHEUS_STT_APP_IPV4:-172.24.0.4}
 
   grafana:
     image: ${GRAFANA_IMAGE:-grafana/grafana:13.1.0}

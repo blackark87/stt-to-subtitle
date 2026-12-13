@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 from stt_to_subtitle.service_clients import (
     ExternalServiceError,
     ExternalStructuredCompletionClient,
+    external_translation_client,
     LMStudioClient,
     OpenAICompatibleClient,
     OperationStopped,
@@ -19,10 +20,12 @@ from stt_to_subtitle.service_clients import (
     STTAPIClient,
     SubtitleValidationClient,
     TranslationPaused,
+    TranslationDeferred,
     TranslationResponseFormatError,
     TranslationResponseIDError,
     batch_segments,
     list_external_models,
+    list_openrouter_providers,
     list_openai_compatible_models,
     normalize_translation_response,
 )
@@ -123,7 +126,79 @@ class AuthenticationHeaderTests(unittest.TestCase):
 
 
 class ExternalStructuredCompletionClientTests(unittest.TestCase):
-    def test_uses_the_explicit_external_model_for_openai_compatible_request(
+    def test_openrouter_lists_structured_endpoints_and_matches_exact_zdr_tags(self) -> None:
+        endpoints = Mock(status_code=200)
+        endpoints.json.return_value = {"data": {"endpoints": [
+            {"tag": "host", "provider_name": "Host"},
+            {"tag": "host/us", "provider_name": "Host"},
+            {"tag": "other", "provider_name": "Other"},
+            {"tag": "unsupported", "supported_parameters": ["temperature"]},
+        ]}}
+        preview = Mock(status_code=200)
+        preview.json.return_value = {"data": [
+            {"model_id": "org/model", "tag": "host/us"},
+            {"model_id": "org/not-the-model", "tag": "host"},
+            {"model_id": "org/model", "tag": "other", "safety_retention": True},
+        ]}
+        with patch.object(RetryingJSONClient, "request", side_effect=[endpoints, preview]) as request:
+            rows = list_openrouter_providers("org/model", credential="secret")
+        self.assertEqual([call.args[1] for call in request.call_args_list], [
+            "https://openrouter.ai/api/v1/models/org/model/endpoints",
+            "https://openrouter.ai/api/v1/endpoints/zdr",
+        ])
+        self.assertEqual([(r["tag"], r["zdr"], r["safety_retention"]) for r in rows], [
+            ("host", False, False), ("host/us", True, False), ("other", True, True),
+        ])
+        self.assertNotIn("secret", json.dumps(rows))
+        with patch.object(RetryingJSONClient, "request", side_effect=[endpoints, Mock(status_code=503)]):
+            rows = list_openrouter_providers("org/model", credential="secret")
+        self.assertTrue(all(row["zdr"] is None for row in rows))
+
+    def test_transcript_review_pins_openrouter_without_provider_fallback(self) -> None:
+        client = ExternalStructuredCompletionClient(
+            provider="openrouter", base_url="https://openrouter.ai/api/v1",
+            credential="secret", model="deepseek/deepseek-v4.1-flash",
+            upstream_provider="wafer/mxfp4", zdr=True,
+        )
+        response = Mock(status_code=200)
+        response.json.return_value = {"choices": [{"message": {"content": '{"proposals": []}'}}]}
+        with patch.object(client, "request", return_value=response) as request:
+            for _ in range(2):
+                self.assertEqual(client.complete({"messages": [
+                    {"role": "system", "content": "fixed guidelines"},
+                    {"role": "user", "content": "batch"},
+                ]}), {"proposals": []})
+        for call in request.call_args_list:
+            sent = call.kwargs["json"]
+            self.assertEqual(sent["provider"], {
+                "only": ["wafer/mxfp4"], "allow_fallbacks": False, "require_parameters": True, "zdr": True,
+            })
+            self.assertEqual(sent["messages"][0]["content"], "fixed guidelines")
+            self.assertNotIn("secret", json.dumps(sent))
+
+    def test_openrouter_keeps_system_instructions_for_the_requested_models(self) -> None:
+        for model in (
+            "deepseek/deepseek-v4-pro", "qwen/qwen3.8-27b",
+            "z-ai/glm-5.3", "moonshotai/kimi-k3",
+        ):
+            with self.subTest(model=model):
+                client = ExternalStructuredCompletionClient(
+                    provider="openrouter", base_url="https://openrouter.ai/api/v1",
+                    credential="secret", model=model,
+                )
+                response = Mock(status_code=200)
+                response.json.return_value = {"choices": [{"message": {"content": '{"ok": true}'}}]}
+                messages = [{"role": "system", "content": "guidelines"}, {"role": "user", "content": "input"}]
+                with patch.object(client, "request", return_value=response) as request:
+                    self.assertEqual(client.complete({"messages": messages}), {"ok": True})
+                request.assert_called_once()
+                self.assertEqual(request.call_args.args[1], "https://openrouter.ai/api/v1/chat/completions")
+                payload = request.call_args.kwargs["json"]
+                self.assertEqual(payload["messages"], messages)
+                self.assertEqual(payload["provider"], {"require_parameters": True})
+                self.assertEqual(payload["reasoning"], {"effort": "low", "exclude": True})
+
+    def test_venice_structured_request_uses_fixed_origin_and_schema(
         self,
     ) -> None:
         response = Mock(status_code=200)
@@ -136,10 +211,10 @@ class ExternalStructuredCompletionClientTests(unittest.TestCase):
             ]
         }
         client = ExternalStructuredCompletionClient(
-            provider="nvidia_build",
-            base_url="https://integrate.api.nvidia.com/v1",
+            provider="venice",
+            base_url="https://ignored.test/v1",
             credential="secret",
-            model="nvidia/model",
+            model="venice-model",
         )
 
         with patch.object(
@@ -166,10 +241,15 @@ class ExternalStructuredCompletionClientTests(unittest.TestCase):
         self.assertEqual(result, {"value": "generated"})
         self.assertEqual(
             request.call_args.args[1],
-            "https://integrate.api.nvidia.com/v1/chat/completions",
+            "https://api.venice.ai/api/v1/chat/completions",
         )
         sent = request.call_args.kwargs["json"]
-        self.assertEqual(sent["model"], "nvidia/model")
+        self.assertEqual(sent["model"], "venice-model")
+        self.assertEqual(request.call_args.kwargs["headers"]["Authorization"], "Bearer secret")
+        self.assertTrue(sent["response_format"]["json_schema"]["strict"])
+        self.assertFalse(sent["venice_parameters"]["include_venice_system_prompt"])
+        self.assertTrue(sent["venice_parameters"]["strip_thinking_response"])
+        self.assertNotIn("provider", sent)
         self.assertNotIn("credential", sent)
         response.close.assert_called_once()
 
@@ -324,26 +404,55 @@ class OpenAICompatibleModelTests(unittest.TestCase):
             "https://bedrock.ap-northeast-2.amazonaws.com/foundation-models",
         )
 
-    def test_uses_nvidia_build_openai_compatible_model_endpoint(self) -> None:
+    def test_venice_checks_inference_access_and_lists_schema_capable_text_models(self) -> None:
+        access = Mock(status_code=200)
+        access.json.return_value = {"data": {"accessPermitted": True, "balances": {"USD": 10}}}
         response = Mock(status_code=200)
-        response.json.return_value = {"data": [{"id": "nvidia/model"}]}
+        spec = {"capabilities": {"supportsResponseSchema": True}}
+        response.json.return_value = {"data": [
+            {"id": "venice-model", "type": "text", "model_spec": spec},
+            {"id": "venice-model", "type": "text", "model_spec": spec},
+            {"id": "audio", "type": "tts", "model_spec": spec},
+            {"id": "unsupported", "type": "text",
+             "model_spec": {"capabilities": {"supportsResponseSchema": False}}},
+            {"id": "encrypted", "type": "text",
+             "model_spec": {"capabilities": {"supportsResponseSchema": True, "supportsE2EE": True}}},
+            {"id": "unknown", "type": "text"},
+        ]}
 
         with patch.object(
             RetryingJSONClient,
             "request",
-            return_value=response,
+            side_effect=[access, response],
         ) as request:
             models = list_external_models(
-                provider="nvidia_build",
-                base_url="",
+                provider="venice",
+                base_url="https://ignored.test/v1",
                 credential="secret",
             )
 
-        self.assertEqual(models, ["nvidia/model"])
-        self.assertEqual(
-            request.call_args.args[1],
-            "https://integrate.api.nvidia.com/v1/models",
-        )
+        self.assertEqual(models, ["venice-model"])
+        self.assertEqual([call.args for call in request.call_args_list], [
+            ("GET", "https://api.venice.ai/api/v1/api_keys/rate_limits"),
+            ("GET", "https://api.venice.ai/api/v1/models"),
+        ])
+        self.assertEqual(request.call_args.kwargs["params"], {"type": "text"})
+        for call in request.call_args_list:
+            self.assertEqual(call.kwargs["headers"]["Authorization"], "Bearer secret")
+        access.close.assert_called_once()
+        response.close.assert_called_once()
+
+    def test_venice_does_not_fetch_models_for_denied_or_invalid_key(self) -> None:
+        for status, data in ((401, {"error": "secret"}), (200, {}), (200, {"data": {"accessPermitted": False}})):
+            response = Mock(status_code=status)
+            response.json.return_value = data
+            with self.subTest(status=status, data=data), patch.object(
+                RetryingJSONClient, "request", return_value=response,
+            ) as request, self.assertRaises(ExternalServiceError) as caught:
+                list_external_models(provider="venice", base_url="", credential="secret")
+            request.assert_called_once()
+            self.assertNotIn("secret", str(caught.exception))
+            response.close.assert_called_once()
 
 
 class SubtitleValidationClientTests(unittest.TestCase):
@@ -871,6 +980,120 @@ class STTAPIClientProgressTests(unittest.TestCase):
 
 
 class TranslationResponseTests(unittest.TestCase):
+    def test_openrouter_pins_every_batch_and_records_guidelines_and_provider(self) -> None:
+        completions = []
+        client = external_translation_client(
+            provider="openrouter", base_url="", credential="secret",
+            model="z-ai/glm-5.3-flash", region="", max_segments=1,
+            max_characters=24000, upstream_provider="wafer", session_id="job-123",
+            completion_observer=completions.append,
+        )
+        def complete(_method, _url, **kwargs):
+            payload = kwargs["json"]
+            targets = json.loads(payload["messages"][1]["content"])["target_segments"]
+            response = Mock(status_code=200)
+            response.json.return_value = {
+                "id": "gen-test", "model": "z-ai/glm-5.3-flash",
+                "openrouter_metadata": {"endpoints": {"available": [{"provider": "Wafer", "selected": True}]}},
+                "usage": {"prompt_tokens_details": {"cached_tokens": 100}},
+                "choices": [{"message": {"content": json.dumps({
+                    "translations": [{"id": item["id"], "text": "번역"} for item in targets],
+                })}}],
+            }
+            return response
+        with patch.object(client, "request", side_effect=complete) as request:
+            client.translate([{"id": "one", "text": "こんにちは"}, {"id": "two", "text": "ありがとう"}], system_prompt="fixed guidelines")
+        self.assertEqual(request.call_count, 2)
+        for call in request.call_args_list:
+            self.assertEqual(call.kwargs["json"]["provider"], {
+                "only": ["wafer"], "allow_fallbacks": False, "require_parameters": True,
+            })
+            self.assertEqual(call.kwargs["json"]["session_id"], "job-123")
+            self.assertEqual(call.kwargs["json"]["messages"][0], {"role": "system", "content": "fixed guidelines"})
+            self.assertEqual(call.kwargs["headers"]["X-OpenRouter-Metadata"], "enabled")
+        self.assertEqual(len(completions), 2)
+        self.assertEqual(len({item["guideline_sha256"] for item in completions}), 1)
+        self.assertTrue(all(item["upstream_provider"] == "Wafer" and item["cached_tokens"] == 100 for item in completions))
+        self.assertNotIn("secret", json.dumps(completions))
+
+    def test_pinned_provider_failure_does_not_issue_fallback_requests(self) -> None:
+        client = external_translation_client(
+            provider="openrouter", base_url="", credential="secret",
+            model="z-ai/glm-5.3-flash", region="", max_segments=120,
+            max_characters=24000, upstream_provider="wafer",
+        )
+        response = Mock(status_code=503)
+        response.json.return_value = {"error": {"message": "provider unavailable"}}
+        with patch.object(client, "request", return_value=response) as request:
+            with self.assertRaises(ExternalServiceError):
+                client.translate([{"id": "one", "text": "こんにちは"}])
+        self.assertEqual(request.call_count, 1)
+        self.assertFalse(request.call_args.kwargs["json"]["provider"]["allow_fallbacks"])
+
+    def test_external_large_batch_keeps_character_limit_and_output_budget(self) -> None:
+        client = external_translation_client(
+            provider="openrouter", base_url="", credential="secret",
+            model="qwen/qwen3.8-27b", region="", max_segments=120,
+            max_characters=24000, max_output_tokens=16384,
+        )
+        def complete(_method, _url, **kwargs):
+            payload = kwargs["json"]
+            targets = json.loads(payload["messages"][1]["content"])["target_segments"]
+            response = Mock(status_code=200)
+            response.json.return_value = {"choices": [{"message": {"content": json.dumps({
+                "translations": [{"id": item["id"], "text": "번역"} for item in targets],
+            })}}]}
+            return response
+        segments = [{"id": f"segment-{index}", "text": "あ" * 1000} for index in range(25)]
+        with patch.object(client, "request", side_effect=complete) as request:
+            result = client.translate(segments)
+        self.assertEqual(len(result), 25)
+        self.assertEqual([
+            len(json.loads(call.kwargs["json"]["messages"][1]["content"])["target_segments"])
+            for call in request.call_args_list
+        ], [24, 1])
+        self.assertTrue(all(call.kwargs["json"]["max_tokens"] == 16384 for call in request.call_args_list))
+
+    def test_openrouter_includes_guidelines_in_every_draft_and_review_batch(self) -> None:
+        for model in (
+            "deepseek/deepseek-v4-pro", "qwen/qwen3.8-27b",
+            "z-ai/glm-5.3", "moonshotai/kimi-k3",
+        ):
+            with self.subTest(model=model):
+                client = external_translation_client(
+                    provider="openrouter", base_url="", credential="secret",
+                    model=model, region="", max_segments=1, max_characters=6000,
+                )
+                def complete(_method, _url, **kwargs):
+                    request = kwargs["json"]
+                    source = json.loads(request["messages"][1]["content"])
+                    items = [{"id": item["id"], "text": "번역"} for item in source["target_segments"]]
+                    response = Mock(status_code=200)
+                    response.json.return_value = {"choices": [{"message": {
+                        "content": json.dumps({"translations": items}),
+                    }}]}
+                    return response
+                with patch.object(client, "request", side_effect=complete) as request:
+                    translations = client.translate(
+                        [{"id": "segment-1", "text": "こんにちは"}, {"id": "segment-2", "text": "さようなら"}],
+                        system_prompt="draft guidelines", review_prompt="review guidelines",
+                        review_rounds=1,
+                    )
+                self.assertEqual([item["id"] for item in translations], ["segment-1", "segment-2"])
+                self.assertEqual(request.call_count, 4)
+                for call in request.call_args_list:
+                    self.assertEqual(call.args[1], "https://openrouter.ai/api/v1/chat/completions")
+                    payload = call.kwargs["json"]
+                    self.assertEqual(payload["model"], model)
+                    self.assertEqual(len(payload["messages"]), 2)
+                    self.assertEqual(payload["messages"][0]["role"], "system")
+                    self.assertEqual(payload["messages"][0]["content"],
+                                     "review guidelines" if call.kwargs["metric_operation"] == "review" else "draft guidelines")
+                    self.assertEqual(payload["provider"], {"require_parameters": True})
+                    self.assertEqual(payload["response_format"]["type"], "json_schema")
+                    self.assertNotIn("reasoning_effort", payload)
+                    self.assertEqual(payload["reasoning"], {"effort": "low", "exclude": True})
+
     def test_adds_five_previous_and_three_following_context_segments(
         self,
     ) -> None:
@@ -1250,6 +1473,34 @@ class TranslationResponseTests(unittest.TestCase):
         self.assertEqual(client._translate_batch_with_recovery.call_count, 2)
         self.assertEqual(progress[0], (0, 3))
         self.assertEqual(progress[-1], (2, 3))
+        self.assertEqual(len(checkpoints[-1]), 2)
+
+    def test_scale_down_defers_after_saving_active_batches(self) -> None:
+        client = OpenAICompatibleClient(
+            "http://translation.test/v1", "", "model", max_segments=1
+        )
+        active_batches = threading.Barrier(2, timeout=2)
+
+        def translate_batch(batch, *_args):
+            active_batches.wait()
+            return [{"id": str(batch[0]["id"]), "text": "번역"}]
+
+        client._translate_batch_with_recovery = Mock(
+            side_effect=translate_batch
+        )
+        checkpoints: list[list[dict[str, str]]] = []
+        with self.assertRaises(TranslationDeferred):
+            client.translate(
+                [
+                    {"id": "segment-1", "text": "一"},
+                    {"id": "segment-2", "text": "二"},
+                    {"id": "segment-3", "text": "三"},
+                ],
+                max_workers=2,
+                on_batch=checkpoints.append,
+                should_defer=lambda: True,
+            )
+        self.assertEqual(client._translate_batch_with_recovery.call_count, 2)
         self.assertEqual(len(checkpoints[-1]), 2)
 
     def test_shares_request_limit_across_parallel_file_translations(

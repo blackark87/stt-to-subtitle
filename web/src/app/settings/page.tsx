@@ -4,6 +4,8 @@ import { useCallback, useState } from "react";
 import { Icon } from "@/components/Icon";
 import { Freshness } from "@/components/Freshness";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
+import { OpenRouterRoutingSettings } from "@/components/OpenRouterRouting";
+import { TranscriptReviewSettingsForm } from "@/components/TranscriptReviewSettingsForm";
 import {
   api,
   type ExternalModelProfile,
@@ -33,8 +35,7 @@ const PROMPT_RUN_STATUS_LABEL = {
 
 const EXTERNAL_PROVIDER_LABEL: Record<ExternalModelProvider, string> = {
   openrouter: "OpenRouter",
-  bedrock: "AWS Bedrock",
-  nvidia_build: "NVIDIA Build",
+  venice: "Venice AI",
 };
 
 type PromptStage = "translation" | "review";
@@ -81,6 +82,7 @@ interface TranslationEndpointForm {
   base_url: string;
   token: string;
   capacity: number;
+  workers_per_job: number;
   resource_group_id: string;
   enabled: boolean;
   thinking_enabled: boolean;
@@ -92,6 +94,7 @@ const EMPTY_TRANSLATION_ENDPOINT: TranslationEndpointForm = {
   base_url: "",
   token: "",
   capacity: 1,
+  workers_per_job: 1,
   resource_group_id: "local-gpu",
   enabled: true,
   thinking_enabled: false,
@@ -203,6 +206,7 @@ export default function SettingsPage() {
               token: translationForm.token || null,
               enabled: translationForm.enabled,
               capacity: translationForm.capacity,
+              workers_per_job: translationForm.workers_per_job,
               resource_group_id: translationForm.resource_group_id,
               thinking_enabled: translationForm.thinking_enabled,
             })
@@ -212,6 +216,7 @@ export default function SettingsPage() {
               token: translationForm.token,
               enabled: translationForm.enabled,
               capacity: translationForm.capacity,
+              workers_per_job: translationForm.workers_per_job,
               resource_group_id: translationForm.resource_group_id,
               thinking_enabled: translationForm.thinking_enabled,
             });
@@ -275,6 +280,7 @@ export default function SettingsPage() {
       base_url: endpoint.base_url,
       token: "",
       capacity: endpoint.capacity,
+      workers_per_job: endpoint.workers_per_job,
       resource_group_id: endpoint.resource_group_id,
       enabled: endpoint.enabled,
       thinking_enabled: endpoint.thinking_enabled,
@@ -309,6 +315,7 @@ export default function SettingsPage() {
       base_url: endpoint.base_url,
       enabled: endpoint.enabled,
       capacity: endpoint.capacity,
+      workers_per_job: endpoint.workers_per_job,
       resource_group_id: endpoint.resource_group_id,
       thinking_enabled: thinkingEnabled,
     }),
@@ -386,22 +393,31 @@ export default function SettingsPage() {
     );
   };
 
+  const checkExternalModel = async (provider: ExternalModelProvider) => {
+    try {
+      await api.probeExternalModel(provider);
+    } catch (error) {
+      await refresh();
+      throw error;
+    }
+  };
+
   const submitExternalModel = async (
     event: React.FormEvent<HTMLFormElement>,
     profile: ExternalModelProfile,
   ) => {
     event.preventDefault();
     const values = new FormData(event.currentTarget);
+    const key = String(values.get("credential") ?? "").trim();
+    event.currentTarget.reset();
     await guard(
       async () => {
-        await api.updateExternalModel(profile.provider, {
-          base_url: String(values.get("base_url") ?? ""),
-          credential: String(values.get("credential") ?? "") || null,
-          region: String(values.get("region") ?? ""),
-        });
-        await api.probeExternalModel(profile.provider);
+        if (key) {
+          await api.updateExternalModel(profile.provider, { credential: key });
+        }
+        await checkExternalModel(profile.provider);
       },
-      `${profile.provider} 인증과 모델 목록을 확인했습니다.`,
+      `${EXTERNAL_PROVIDER_LABEL[profile.provider]} 인증과 모델 목록을 확인했습니다.`,
     );
   };
 
@@ -480,7 +496,7 @@ export default function SettingsPage() {
         message={busy ? "설정 변경을 적용하는 중입니다" : "설정을 불러오는 중입니다"}
       />
       <header className="topbar">
-        <div className="page-title"><h1>설정</h1><p>전사·번역 서버와 화면 표시 규칙을 관리합니다.</p></div>
+        <h1>설정</h1>
         <span className="topbar-spacer" />
         <Freshness status={status} updatedAt={updatedAt} error={error} refreshing={refreshing} />
         <button type="button" className="btn sec sm" disabled={refreshing} onClick={() => void refresh()}>
@@ -490,16 +506,25 @@ export default function SettingsPage() {
       </header>
 
       <div className="content settings-content">
+        <nav className="settings-nav" aria-label="설정 바로가기">
+          <a href="#runtime-servers">전사 서버</a>
+          {translationGroups.map(({ stage, label }) => <a href={`#translation-${stage}`} key={stage}>{label}</a>)}
+          {data?.transcript_review && <a href="#transcript-review-settings-title">전사 검토</a>}
+          <a href="#external-models-title">외부 모델</a>
+          <a href="#translation-prompts">프롬프트</a>
+          <a href="#prompt-feedback-title">수정 피드백</a>
+          <a href="#path-display-rules">폴더 경로</a>
+        </nav>
         {notice ? (
-          <p role="status" style={{ margin: 0, color: "var(--ok)", fontSize: ".82rem" }}>{notice}</p>
+          <p role="status" className="notice success">{notice}</p>
         ) : null}
         {actionError ? (
-          <p role="alert" style={{ margin: 0, color: "var(--bad)", fontSize: ".82rem" }}>{actionError}</p>
+          <p role="alert" className="notice error">{actionError}</p>
         ) : null}
 
         <section className="card">
           <div className="card-head">
-            <div><h2>전사 모델 서버</h2><span className="sub m">{runtimes.length}개 서버</span></div>
+            <div><h2 id="runtime-servers">전사 모델 서버</h2><span className="sub m">{runtimes.length}개 서버</span></div>
             {runtimeEditorOpen ? <span className="b line">{form.id ? "수정 중" : "추가 중"}</span> : (
               <button type="button" className="btn sec sm" onClick={() => { setForm(EMPTY); setRuntimeEditorOpen(true); }}><Icon name="plus" size={14} />서버 추가</button>
             )}
@@ -564,19 +589,19 @@ export default function SettingsPage() {
           const editingServer = group.servers.find((server) => server.id === translationForm.id);
           return <section className="card" key={group.stage}>
             <div className="card-head">
-              <h2>{group.label}</h2>
+              <h2 id={`translation-${group.stage}`}>{group.label}</h2>
               {translationEditorStage === group.stage ? <span className="b line">{translationForm.id ? "수정 중" : "추가 중"}</span> : <button type="button" className="btn sec sm" onClick={() => { setTranslationForm(EMPTY_TRANSLATION_ENDPOINT); setTranslationEditorStage(group.stage); }}><Icon name="plus" size={14} />서버 추가</button>}
             </div>
             <div className="card-body flush">
               <div className="tbl settings-translation-table" role="table" aria-label={`${group.label} 서버 목록`}>
-                <div className="tr head translation-server-grid" role="row"><span role="columnheader">서버</span><span role="columnheader">모델 선택</span><span role="columnheader">Thinking</span><span role="columnheader">연결 / 라우팅</span><span role="columnheader" className="r">요청</span><span role="columnheader">사용</span><span role="columnheader">일괄 처리 우선</span><span role="columnheader" className="r">관리</span></div>
+                <div className="tr head translation-server-grid" role="row"><span role="columnheader">서버</span><span role="columnheader">모델 선택</span><span role="columnheader">Thinking</span><span role="columnheader">연결 / 라우팅</span><span role="columnheader">동시 작업 / 작업당 워커</span><span role="columnheader">사용</span><span role="columnheader">일괄 처리 우선</span><span role="columnheader" className="r">관리</span></div>
                 {group.servers.map((server) => {
                   if (translationEditorStage === group.stage && translationForm.id === server.id) return <form key={server.id} className="tr translation-server-grid inline-edit-row" role="row" onSubmit={submitTranslationEndpoint}>
                     <div role="cell" data-label="서버" className="inline-server-fields"><input required maxLength={80} className={field} aria-label="서버 이름" value={translationForm.name} onChange={(event) => setTranslationForm({ ...translationForm, name: event.target.value })} /><input required type="url" className={field} aria-label="API 주소" value={translationForm.base_url} onChange={(event) => setTranslationForm({ ...translationForm, base_url: event.target.value })} /><input type="password" autoComplete="new-password" className={field} aria-label="API 토큰" value={translationForm.token} onChange={(event) => setTranslationForm({ ...translationForm, token: event.target.value })} placeholder={editingServer?.token_configured ? "토큰: 비우면 유지" : "API 토큰"} /><label className="server-resource-field"><span>GPU 공유 그룹</span><input required maxLength={80} className={field} aria-label="GPU 공유 그룹" value={translationForm.resource_group_id} onChange={(event) => setTranslationForm({ ...translationForm, resource_group_id: event.target.value })} /><small>같은 GPU를 사용하는 전사·번역 서버에 같은 값을 지정합니다.</small></label></div>
                     <label role="cell" data-label="모델 선택"><select className="ctl translation-model-select" aria-label={`${server.name} 모델 선택`} value={server.selected_model} disabled={busy || server.models.length === 0} onChange={(event) => void guard(() => api.updateTranslationServerModel(group.stage, server.id, event.target.value), "번역 모델을 저장했습니다.")}><option value="" disabled>{server.models.length ? "모델 선택" : "확인 후 선택"}</option>{server.models.map((model) => <option value={model} key={model}>{model}</option>)}</select></label>
                     <label role="cell" data-label="Thinking" className="translation-toggle"><input type="checkbox" checked={translationForm.thinking_enabled} onChange={(event) => setTranslationForm({ ...translationForm, thinking_enabled: event.target.checked })} /><span>{translationForm.thinking_enabled ? "사용" : "미사용"}</span></label>
                     <span role="cell" data-label="연결 상태"><span className="b line">수정 중</span></span>
-                    <label role="cell" data-label="요청" className="inline-number-field"><input type="number" min={1} max={8} className={field} aria-label="동시 요청" value={translationForm.capacity} onChange={(event) => setTranslationForm({ ...translationForm, capacity: Number(event.target.value) })} /></label>
+                    <div role="cell" data-label="동시 작업 / 작업당 워커" className="translation-concurrency-fields"><label><span>동시 작업</span><input required type="number" min={1} max={8} className={field} value={translationForm.capacity} onChange={(event) => setTranslationForm({ ...translationForm, capacity: Number(event.target.value) })} /></label><label><span>작업당 워커</span><input required type="number" min={1} max={8} className={field} value={translationForm.workers_per_job} onChange={(event) => setTranslationForm({ ...translationForm, workers_per_job: Number(event.target.value) })} /></label></div>
                     <label role="cell" data-label="사용" className="translation-toggle"><input type="checkbox" checked={translationForm.enabled} onChange={(event) => setTranslationForm({ ...translationForm, enabled: event.target.checked, batch_preferred: event.target.checked && translationForm.batch_preferred })} /><span>{translationForm.enabled ? "ON" : "OFF"}</span></label>
                     <span role="cell" data-label="일괄 처리 우선" className="m">{translationForm.batch_preferred ? "선택됨" : "미선택"}</span>
                     <span role="cell" data-label="관리" className="btns translation-server-actions"><button type="submit" className="btn sm" disabled={busy}>저장</button><button type="button" className="btn sec sm" onClick={() => { setTranslationForm(EMPTY_TRANSLATION_ENDPOINT); setTranslationEditorStage(null); }}>취소</button></span>
@@ -588,7 +613,7 @@ export default function SettingsPage() {
                     <label role="cell" data-label="모델 선택"><select className="ctl translation-model-select" aria-label={`${server.name} 모델 선택`} value={server.selected_model} disabled={busy || server.models.length === 0} onChange={(event) => void guard(() => api.updateTranslationServerModel(group.stage, server.id, event.target.value), "번역 모델을 저장했습니다.")}><option value="" disabled>{server.models.length ? "모델 선택" : "확인 후 선택"}</option>{server.models.map((model) => <option value={model} key={model}>{model}</option>)}</select></label>
                     <label role="cell" data-label="Thinking" className="translation-toggle"><input type="checkbox" checked={server.thinking_enabled} disabled={busy} onChange={(event) => void updateTranslationThinking(group.stage, server, event.target.checked)} /><span>{server.thinking_enabled ? "사용" : "미사용"}</span></label>
                     <span role="cell" data-label="연결 / 라우팅" className="translation-server-state"><span title={server.message ?? undefined} className={server.status === "ready" ? "b ok dot" : server.status === "unavailable" ? "b bad dot" : "b wait dot"}>{statusLabel}</span>{routingLabel ? <span className="b hold" title={server.routing_message ?? undefined}>{routingLabel}</span> : null}</span>
-                    <span role="cell" data-label="요청" className="r m">{server.running_jobs} / {server.capacity}</span>
+                    <span role="cell" data-label="동시 작업 / 작업당 워커" className="translation-concurrency-summary"><strong>{server.capacity}개 × {server.workers_per_job}워커</strong><small>API 요청 {server.running_jobs} / {server.capacity * server.workers_per_job}</small></span>
                     <label role="cell" data-label="사용" className="translation-toggle"><input type="checkbox" checked={server.enabled} disabled={busy} onChange={(event) => void updateTranslationRouting(group.stage, server, { enabled: event.target.checked })} /><span>{server.enabled ? "ON" : "OFF"}</span></label>
                     <label role="cell" data-label="일괄 처리 우선" className="translation-toggle"><input type="radio" name={`batch-server-${group.stage}`} checked={server.batch_preferred} disabled={busy || !server.enabled} onChange={() => void updateTranslationRouting(group.stage, server, { batch_preferred: true })} /><span>{server.batch_preferred ? "선택됨" : "선택"}</span></label>
                     <span role="cell" data-label="관리" className="btns translation-server-actions"><button type="button" className="btn sec sm" disabled={busy || !server.base_url} onClick={() => void guard(() => api.probeTranslationEndpoint(group.stage, server.id), "연결 상태와 모델 목록을 확인했습니다.")}>확인</button><button type="button" className="btn sec sm" disabled={busy} onClick={() => editTranslationEndpoint(group.stage, server)}><Icon name="pencil" size={13} />수정</button>{!server.builtin ? <button type="button" className="btn dgr sm" disabled={busy} onClick={() => { if (window.confirm(`${group.label}의 ${server.name} 서버를 삭제할까요?`)) void guard(() => api.deleteTranslationEndpoint(group.stage, server.id), "번역 서버를 삭제했습니다."); }}><Icon name="trash" size={13} /></button> : null}</span>
@@ -599,7 +624,7 @@ export default function SettingsPage() {
                   <span role="cell" data-label="모델 선택" className="m">추가 후 선택</span>
                   <label role="cell" data-label="Thinking" className="translation-toggle"><input type="checkbox" checked={translationForm.thinking_enabled} onChange={(event) => setTranslationForm({ ...translationForm, thinking_enabled: event.target.checked })} /><span>{translationForm.thinking_enabled ? "사용" : "미사용"}</span></label>
                   <span role="cell" data-label="연결 상태"><span className="b line">추가 중</span></span>
-                  <label role="cell" data-label="요청" className="inline-number-field"><input type="number" min={1} max={8} className={field} aria-label="동시 요청" value={translationForm.capacity} onChange={(event) => setTranslationForm({ ...translationForm, capacity: Number(event.target.value) })} /></label>
+                  <div role="cell" data-label="동시 작업 / 작업당 워커" className="translation-concurrency-fields"><label><span>동시 작업</span><input required type="number" min={1} max={8} className={field} value={translationForm.capacity} onChange={(event) => setTranslationForm({ ...translationForm, capacity: Number(event.target.value) })} /></label><label><span>작업당 워커</span><input required type="number" min={1} max={8} className={field} value={translationForm.workers_per_job} onChange={(event) => setTranslationForm({ ...translationForm, workers_per_job: Number(event.target.value) })} /></label></div>
                   <label role="cell" data-label="사용" className="translation-toggle"><input type="checkbox" checked={translationForm.enabled} onChange={(event) => setTranslationForm({ ...translationForm, enabled: event.target.checked })} /><span>{translationForm.enabled ? "ON" : "OFF"}</span></label>
                   <span role="cell" data-label="일괄 처리 우선" className="m">저장 후 선택</span>
                   <span role="cell" data-label="관리" className="btns translation-server-actions"><button type="submit" className="btn sm" disabled={busy}>추가</button><button type="button" className="btn sec sm" onClick={() => { setTranslationForm(EMPTY_TRANSLATION_ENDPOINT); setTranslationEditorStage(null); }}>취소</button></span>
@@ -609,11 +634,18 @@ export default function SettingsPage() {
           </section>;
         })}
 
+        {data?.transcript_review && <TranscriptReviewSettingsForm
+          key={JSON.stringify(data.transcript_review)}
+          settings={data.transcript_review}
+          profiles={data.external_models}
+          onSaved={refresh}
+        />}
+
         <section className="card" aria-labelledby="external-models-title">
           <div className="card-head">
             <div>
               <h2 id="external-models-title">외부 모델</h2>
-              <span className="sub m">외부 검토와 프롬프트 작성에 사용할 모델을 등록합니다.</span>
+              <span className="sub m">1차와 2차에서 각각 모델을 선택합니다. 외부 검토는 2차 완료 후 별도로 요청합니다.</span>
             </div>
           </div>
           <div className="card-body settings-external-models">
@@ -625,7 +657,7 @@ export default function SettingsPage() {
                   : "b wait dot";
               return (
                 <form
-                  key={`${profile.provider}-${profile.updated_at}`}
+                  key={profile.provider}
                   className="settings-editor"
                   onSubmit={(event) => void submitExternalModel(event, profile)}
                 >
@@ -635,26 +667,21 @@ export default function SettingsPage() {
                       {profile.status === "ready" ? "인증 완료" : profile.status === "failed" ? "점검 실패" : "점검 필요"}
                     </span>
                   </div>
-                  {profile.provider === "nvidia_build" ? (
-                    <label className="f">
-                      <span className="lb">API 주소</span>
-                      <input name="base_url" type="url" required className="ctl" defaultValue={profile.base_url} />
-                    </label>
-                  ) : <input name="base_url" type="hidden" value={profile.base_url} />}
-                  {profile.provider === "bedrock" ? (
-                    <label className="f">
-                      <span className="lb">리전</span>
-                      <input name="region" required className="ctl" defaultValue={profile.region} placeholder="ap-northeast-2" />
-                    </label>
-                  ) : <input name="region" type="hidden" value="" />}
+                  {profile.provider === "venice" && (
+                    <p className="m">
+                      <a href="https://venice.ai/settings/api" target="_blank" rel="noopener noreferrer">Venice AI에서 API 키 발급</a>
+                      {" · "}JSON 스키마를 지원하는 텍스트 모델만 표시합니다.
+                    </p>
+                  )}
                   <label className="f">
-                    <span className="lb">API 키 또는 credential</span>
+                    <span className="lb">API 키</span>
                     <input
                       name="credential"
+                      required={!profile.credential_configured}
                       type="password"
                       autoComplete="new-password"
                       className="ctl"
-                      placeholder={profile.credential_configured ? "비우면 기존 값 유지" : "자격 증명 입력"}
+                      placeholder={profile.credential_configured ? "비우면 기존 값 유지" : "API 키 입력"}
                     />
                   </label>
                   <label className="f">
@@ -668,7 +695,7 @@ export default function SettingsPage() {
                         `${EXTERNAL_PROVIDER_LABEL[profile.provider]} 모델을 저장했습니다.`,
                       )}
                     >
-                      <option value="">{profile.models.length ? "모델 선택" : "연결 점검 후 선택"}</option>
+                      <option value="" disabled>{profile.models.length ? "모델 선택" : "연결 점검 후 선택"}</option>
                       {profile.models.map((model) => <option key={model} value={model}>{model}</option>)}
                     </select>
                   </label>
@@ -678,6 +705,13 @@ export default function SettingsPage() {
                       {profile.selected_model || "선택되지 않음"}
                     </strong>
                   </p>
+                  {profile.provider === "openrouter" && profile.configured && (
+                    <OpenRouterRoutingSettings
+                      key={JSON.stringify([profile.selected_model, profile.upstream_provider, profile.zdr])}
+                      profile={profile} busy={busy}
+                      onSave={(route) => void guard(() => api.saveOpenRouterRouting(route), "OpenRouter 요청 설정을 저장했습니다.")}
+                    />
+                  )}
                   {profile.message ? <p className="m" role={profile.status === "failed" ? "alert" : "status"}>{profile.message}</p> : null}
                   <div className="btns">
                     <button type="submit" className="btn" disabled={busy}>저장 및 연결 점검</button>
@@ -686,7 +720,7 @@ export default function SettingsPage() {
                       className="btn sec"
                       disabled={busy || !profile.credential_configured}
                       onClick={() => void guard(
-                        () => api.probeExternalModel(profile.provider),
+                        () => checkExternalModel(profile.provider),
                         `${EXTERNAL_PROVIDER_LABEL[profile.provider]} 인증과 모델 목록을 확인했습니다.`,
                       )}
                     >
@@ -701,7 +735,7 @@ export default function SettingsPage() {
 
         <section className="card">
           <div className="card-head">
-            <div><h2>번역 프롬프트</h2><span className="sub m" title={`${(data?.prompt_categories ?? []).length}개`}>{(data?.prompt_categories ?? []).length}개</span></div>
+            <div><h2 id="translation-prompts">번역 프롬프트</h2><span className="sub m" title={`${(data?.prompt_categories ?? []).length}개`}>{(data?.prompt_categories ?? []).length}개</span></div>
             {promptEditorOpen ? (
               <span className="b line">{promptForm.id ? "수정 중" : "추가 중"}</span>
             ) : (
@@ -821,7 +855,7 @@ export default function SettingsPage() {
           <div className="card-head">
             <div>
               <h2 id="prompt-feedback-title">번역 수정 피드백</h2>
-              <span className="sub m">프롬프트와 단계를 선택해 피드백과 개선 이력을 관리합니다.</span>
+              <span className="sub m">완료된 번역의 문장을 작업 상세에서 수정하면 피드백이 쌓입니다. 여기서는 개선에 사용할 표본을 선택합니다.</span>
             </div>
           </div>
           <div className="card-body prompt-improvement-launcher">
@@ -878,7 +912,7 @@ export default function SettingsPage() {
               <div>
                 <span className={feedbackReady ? "b ok" : "b wait"}>{feedbackReady ? "표본 준비됨" : "표본 부족"}</span>
                 <strong>포함 피드백 {includedScopedFeedback.length}개 · 작업 {includedFeedbackJobCount}개</strong>
-                <span>실행하려면 현재 revision의 포함 피드백 20개와 서로 다른 작업 3개가 필요합니다.</span>
+                <span>20개는 현재 건수가 아니라 개선 실행에 필요한 최소 수정 문장 수입니다. 같은 프롬프트 버전에서 서로 다른 작업 3개 이상도 필요합니다.</span>
               </div>
               <div className="prompt-improvement-actions">
                 <details className="prompt-instruction-details">

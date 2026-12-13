@@ -65,8 +65,12 @@ def copy_files_atomic(
             if target.exists():
                 raise FileExistsError(f"file already exists: {target}")
     staged: list[tuple[Path, Path]] = []
+    originals: dict[Path, Path | None] = {}
+    installed: list[Path] = []
     try:
         for source, target in pairs:
+            if target.is_symlink():
+                raise ValueError(f"refusing to replace symlink: {target}")
             target.parent.mkdir(parents=True, exist_ok=True)
             temporary = target.with_name(
                 f".{target.name}.{os.getpid()}.{uuid4().hex}.tmp"
@@ -82,8 +86,28 @@ def copy_files_atomic(
             for target, _temporary in staged:
                 if target.exists():
                     raise FileExistsError(f"file already exists: {target}")
-        for target, temporary in staged:
-            temporary.replace(target)
+        # A rename is atomic for one file only. Preserve each preceding
+        # target so a failed later rename cannot leave a mixed subtitle pair.
+        for target, temporary in staged[:-1]:
+            original = temporary.with_suffix(".previous") if target.exists() else None
+            originals[target] = original
+            if original is not None:
+                shutil.copyfile(target, original)
+        try:
+            for target, temporary in staged:
+                temporary.replace(target)
+                installed.append(target)
+        except OSError:
+            for target in reversed(installed):
+                original = originals.pop(target)
+                if original is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    original.replace(target)
+            raise
     finally:
         for _target, temporary in staged:
             temporary.unlink(missing_ok=True)
+        for original in originals.values():
+            if original is not None:
+                original.unlink(missing_ok=True)

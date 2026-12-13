@@ -17,6 +17,8 @@ from .backend_contracts import (
     ArtifactCleanupRequest,
     ExternalModelProfileRequest,
     ExternalModelSelectionRequest,
+    OllamaUnloadRequest,
+    OpenRouterRoutingRequest,
     PathDisplayRuleRequest,
     PromptCategoryRequest,
     PromptCategoryStateRequest,
@@ -31,12 +33,15 @@ from .backend_contracts import (
     TranslationServerModelRequest,
     TranscriberEndpointCreateRequest,
     TranscriberEndpointUpdateRequest,
+    TranscriptReviewSettingsRequest,
 )
+from .external_models import EXTERNAL_MODEL_DEFAULT_URLS, ExternalModelProvider
 from .job_state import JobPhase, JobReason, JobState
 from .job_store import PipelineJob
 from .gpu_monitoring import gpu_snapshot_payload
 from .library_progress import summarize_library_progress
 from .operational_metrics import prometheus_exposition
+from .ollama_vram_guard import OllamaClient, OllamaVRAMGuardError
 from .orchestrator import DEFAULT_ARTIFACT_CLEANUP_AGE_DAYS, SubtitleOrchestrator
 from .service_clients import ExternalServiceError
 from .time_display import format_kst_iso
@@ -226,14 +231,8 @@ def capabilities() -> dict[str, Any]:
         "reason_codes": [reason.value for reason in JobReason],
         "subtitle_validator_providers": [
             "openai_compatible",
-            "openrouter",
-            "bedrock",
         ],
-        "external_model_providers": [
-            "openrouter",
-            "bedrock",
-            "nvidia_build",
-        ],
+        "external_model_providers": list(EXTERNAL_MODEL_DEFAULT_URLS),
     }
 
 
@@ -253,6 +252,7 @@ def settings(request: Request) -> dict[str, Any]:
         "translation_groups_error": translation_groups_error,
         "subtitle_validator": service.subtitle_validator_view(),
         "external_models": service.external_model_profiles_view(),
+        "transcript_review": service.transcript_reviews.settings(),
         "path_display_rules": public_value(service.path_display_rules),
         "prompt_categories": public_value(service.all_prompt_categories()),
         "prompt_authoring": public_value(service.prompt_authoring_view()),
@@ -263,6 +263,17 @@ def settings(request: Request) -> dict[str, Any]:
             service.prompt_improvement_runs_view()
         ),
     }
+
+
+@router.put("/settings/transcript-review")
+def update_transcript_review_settings(
+    payload: TranscriptReviewSettingsRequest, request: Request,
+) -> dict[str, Any]:
+    service = service_from_request(request)
+    try:
+        return service.transcript_reviews.update_settings(**payload.model_dump())
+    except (OSError, ValueError, ExternalServiceError) as error:
+        raise bad_request(error) from error
 
 
 @router.put("/settings/servers")
@@ -527,7 +538,7 @@ def external_models(request: Request) -> dict[str, Any]:
 
 @router.put("/settings/external-models/{provider}")
 def update_external_model(
-    provider: str,
+    provider: ExternalModelProvider,
     payload: ExternalModelProfileRequest,
     request: Request,
 ) -> dict[str, Any]:
@@ -545,20 +556,20 @@ def update_external_model(
 
 @router.post("/settings/external-models/{provider}/probe")
 def probe_external_model(
-    provider: str,
+    provider: ExternalModelProvider,
     request: Request,
 ) -> dict[str, Any]:
     try:
         return service_from_request(request).probe_external_model_profile(
             provider
         )
-    except ValueError as error:
+    except (ValueError, ExternalServiceError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
 
 @router.put("/settings/external-models/{provider}/model")
 def select_external_model(
-    provider: str,
+    provider: ExternalModelProvider,
     payload: ExternalModelSelectionRequest,
     request: Request,
 ) -> dict[str, Any]:
@@ -569,6 +580,33 @@ def select_external_model(
         )
     except ValueError as error:
         raise bad_request(error) from error
+
+
+@router.get("/settings/external-models/openrouter/providers")
+def openrouter_providers(
+    request: Request, model: str = Query(min_length=1, max_length=512),
+) -> dict[str, Any]:
+    try:
+        items = service_from_request(request).openrouter_providers(model)
+    except ValueError as error:
+        raise bad_request(error) from error
+    except ExternalServiceError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    return {"model": model, "items": items}
+
+
+@router.put("/settings/external-models/openrouter/routing")
+def save_openrouter_routing(
+    payload: OpenRouterRoutingRequest, request: Request,
+) -> dict[str, Any]:
+    try:
+        return service_from_request(request).save_openrouter_routing(
+            model=payload.model, upstream_provider=payload.upstream_provider, zdr=payload.zdr,
+        )
+    except ValueError as error:
+        raise bad_request(error) from error
+    except ExternalServiceError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
 
 
 @router.get("/settings/path-display-rules")
@@ -864,6 +902,45 @@ def gpu_metrics(request: Request) -> dict[str, Any]:
     if monitor is None:
         raise HTTPException(status_code=503, detail="GPU monitor is not initialized")
     return gpu_snapshot_payload(monitor.snapshot())
+
+
+def _ollama_client(request: Request) -> OllamaClient:
+    settings = service_from_request(request).settings.ollama_vram_guard_settings
+    if not settings.enabled:
+        raise HTTPException(status_code=503, detail="Ollama 서버가 설정되지 않았습니다.")
+    return OllamaClient(
+        settings.base_url,
+        timeout_seconds=settings.request_timeout_seconds,
+    )
+
+
+@router.get("/operations/ollama/models")
+def loaded_ollama_models(request: Request) -> dict[str, Any]:
+    try:
+        models = _ollama_client(request).loaded_models()
+    except OllamaVRAMGuardError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    return {"models": sorted(models)}
+
+
+@router.post("/operations/ollama/models/unload")
+def unload_ollama_model(
+    payload: OllamaUnloadRequest,
+    request: Request,
+) -> dict[str, Any]:
+    client = _ollama_client(request)
+    model = payload.model.strip()
+    if not model:
+        raise HTTPException(status_code=422, detail="모델 이름이 필요합니다.")
+    try:
+        loaded = client.loaded_models()
+        if model not in loaded:
+            raise HTTPException(status_code=404, detail="로드된 Ollama 모델이 아닙니다.")
+        client.unload(model)
+        remaining = client.loaded_models()
+    except OllamaVRAMGuardError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    return {"models": sorted(remaining), "unloaded": model not in remaining}
 
 
 @router.get("/operations/database-integrity")

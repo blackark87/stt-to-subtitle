@@ -26,13 +26,19 @@ from .backend_contracts import (
     JobIdsRequest,
     ReprocessRequest,
     RestartTranslationRequest,
+    ReconfigureTranslationRequest,
     SubtitleGenerationPublishRequest,
     SubtitleTimelineUpdateRequest,
     TranslationItemUpdateRequest,
     TranslationSelectionRequest,
+    TranscriptReviewRequest,
+    TranscriptReviewApplyRequest,
+    TranscriptReviewAudioRequest,
 )
 from .contracts import TRANSCRIPT_SCHEMA_VERSION, validate_transcript
 from .files import sha256_file
+from .job_state import display_phase_for_job
+from .job_workflow import workflow_primary_path, workflow_root_id
 from .media_preview import (
     guess_media_type,
     iter_file_range,
@@ -51,17 +57,6 @@ from .translation_comparison import compare_translation_items
 
 
 router = APIRouter(prefix="/api/v1")
-
-
-_WORKFLOW_OPERATION_ORDER = {
-    "extract": 0,
-    "transcribe": 1,
-    "full": 1,
-    "translate": 2,
-    "draft_translate": 2,
-    "review_translate": 3,
-    "external_review": 4,
-}
 
 
 def _job_list_payloads(service: Any, jobs: list[Any]) -> list[dict[str, Any]]:
@@ -173,91 +168,6 @@ def _current_subtitle_validation(service: Any, job: Any) -> dict[str, Any] | Non
         return None
 
 
-def _workflow_root_id(job: Any, jobs_by_id: dict[str, Any]) -> str:
-    """Return the transcription/root execution that owns a phase-job chain."""
-
-    current = job
-    seen = {str(job.id)}
-    while True:
-        parent_id = str(
-            current.options.get("pipeline_parent_job_id", "") or ""
-        )
-        if not parent_id or parent_id in seen:
-            return str(current.id)
-        parent = jobs_by_id.get(parent_id)
-        if parent is None:
-            return str(current.id)
-        seen.add(parent_id)
-        current = parent
-
-
-def _workflow_parent_id(job: Any) -> str:
-    return str(job.options.get("pipeline_parent_job_id", "") or "")
-
-
-def _workflow_depth(job: Any, jobs_by_id: dict[str, Any]) -> int:
-    depth = 0
-    current = job
-    seen = {str(job.id)}
-    while True:
-        parent_id = _workflow_parent_id(current)
-        if not parent_id or parent_id in seen:
-            return depth
-        parent = jobs_by_id.get(parent_id)
-        if parent is None:
-            return depth
-        seen.add(parent_id)
-        current = parent
-        depth += 1
-
-
-def _workflow_job_rank(job: Any, jobs_by_id: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        job.state != "done",
-        _workflow_depth(job, jobs_by_id),
-        _WORKFLOW_OPERATION_ORDER.get(job.operation, 0),
-        job.updated_at,
-        job.created_at,
-        str(job.id),
-    )
-
-
-def _workflow_primary_path(workflow_jobs: list[Any]) -> list[Any]:
-    """Select the current/deepest branch and return its root-to-leaf lineage."""
-
-    if not workflow_jobs:
-        return []
-    jobs_by_id = {str(candidate.id): candidate for candidate in workflow_jobs}
-    parent_ids = {
-        parent_id
-        for candidate in workflow_jobs
-        if (parent_id := _workflow_parent_id(candidate)) in jobs_by_id
-    }
-    leaves = [
-        candidate
-        for candidate in workflow_jobs
-        if str(candidate.id) not in parent_ids
-    ]
-    leaf = max(
-        leaves or workflow_jobs,
-        key=lambda candidate: _workflow_job_rank(candidate, jobs_by_id),
-    )
-    lineage = [leaf]
-    seen = {str(leaf.id)}
-    current = leaf
-    while True:
-        parent_id = _workflow_parent_id(current)
-        if not parent_id or parent_id in seen:
-            break
-        parent = jobs_by_id.get(parent_id)
-        if parent is None:
-            break
-        lineage.append(parent)
-        seen.add(parent_id)
-        current = parent
-    return list(reversed(lineage))
-
-
 def _workflow_list_payloads(
     service: Any,
     projections: list[tuple[Any, str]],
@@ -273,6 +183,29 @@ def _workflow_list_payloads(
     return items
 
 
+def _completed_workflow_phases(primary_path: list[Any]) -> set[str]:
+    completed = {
+        display_phase_for_job(job.phase, job.operation, job.options)
+        for job in primary_path
+        if job.state == "done"
+    }
+    if any(
+        job.transcript_path
+        and (job.phase not in {"extraction", "transcription"} or job.state == "done")
+        for job in primary_path
+    ):
+        completed.add("transcription")
+    if any(
+        job.operation in {"translate", "full"}
+        and job.state == "done"
+        and display_phase_for_job(job.phase, job.operation, job.options)
+        == "review_translation"
+        for job in primary_path
+    ):
+        completed.add("draft_translation")
+    return completed
+
+
 def _previous_subtitle_workflow_payloads(
     service: Any,
     job: Any,
@@ -280,7 +213,7 @@ def _previous_subtitle_workflow_payloads(
     jobs_by_id: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Summarize subtitle-producing runs outside the current workflow."""
-    current_root_id = _workflow_root_id(job, jobs_by_id)
+    current_root_id = workflow_root_id(job, jobs_by_id)
     generations_by_root: dict[str, list[tuple[dict[str, Any], Any]]] = {}
     for generation in service.store.list_subtitle_generations_for_source(
         job.source_rel
@@ -288,7 +221,7 @@ def _previous_subtitle_workflow_payloads(
         generation_job = jobs_by_id.get(str(generation["job_id"]))
         if generation_job is None:
             continue
-        root_id = _workflow_root_id(generation_job, jobs_by_id)
+        root_id = workflow_root_id(generation_job, jobs_by_id)
         if root_id == current_root_id:
             continue
         generations_by_root.setdefault(root_id, []).append(
@@ -299,7 +232,7 @@ def _previous_subtitle_workflow_payloads(
     for candidate in all_jobs:
         if candidate.source_rel != job.source_rel:
             continue
-        root_id = _workflow_root_id(candidate, jobs_by_id)
+        root_id = workflow_root_id(candidate, jobs_by_id)
         if root_id == current_root_id:
             continue
         if candidate.status == "completed" and (
@@ -314,7 +247,7 @@ def _previous_subtitle_workflow_payloads(
         candidate
         for candidate in all_jobs
         if candidate.source_rel == job.source_rel
-        and _workflow_root_id(candidate, jobs_by_id) in historical_root_ids
+        and workflow_root_id(candidate, jobs_by_id) in historical_root_ids
     ]
     completion_summaries = service.store.job_completion_summaries(
         [str(candidate.id) for candidate in historical_jobs]
@@ -346,7 +279,7 @@ def _previous_subtitle_workflow_payloads(
             candidate
             for candidate in all_jobs
             if candidate.source_rel == job.source_rel
-            and _workflow_root_id(candidate, jobs_by_id) == root_id
+            and workflow_root_id(candidate, jobs_by_id) == root_id
         ]
         workflow_jobs.sort(
             key=lambda candidate: (
@@ -460,6 +393,9 @@ def list_jobs(
     request: Request,
     operation: list[str] | None = Query(default=None),
     phase: list[str] | None = Query(default=None),
+    completed_phase: list[Literal[
+        "transcription", "draft_translation", "review_translation", "external_review"
+    ]] | None = Query(default=None),
     state: list[str] | None = Query(default=None),
     reason_code: list[str] | None = Query(default=None),
     limit: int = Query(default=100, ge=1, le=1000),
@@ -467,30 +403,47 @@ def list_jobs(
     include_comparisons: bool = True,
 ) -> dict[str, Any]:
     service = service_from_request(request)
-    filters = {
-        "operations": operation,
-        "phases": phase,
-        "states": state,
-        "reason_codes": reason_code,
-        "include_comparison_transcriptions": include_comparisons,
-    }
     all_jobs = service.store.list_jobs(
         limit=None,
         include_comparison_transcriptions=True,
     )
     jobs_by_id = {str(job.id): job for job in all_jobs}
-    matching_jobs = service.store.list_jobs(limit=None, **filters)
-    matching_ids = {str(job.id) for job in matching_jobs}
+    operation_filter = set(operation or [])
+    phase_filter = set(phase or [])
+    completed_phase_filter = set(completed_phase or [])
+    state_filter = set(state or [])
+    reason_filter = set(reason_code or [])
     grouped: dict[str, list[Any]] = {}
     for job in all_jobs:
-        root_id = _workflow_root_id(job, jobs_by_id)
+        root_id = workflow_root_id(job, jobs_by_id)
         grouped.setdefault(root_id, []).append(job)
 
     projections: list[tuple[Any, str]] = []
     for root_id, workflow_jobs in grouped.items():
-        primary_path = _workflow_primary_path(workflow_jobs)
+        primary_path = workflow_primary_path(workflow_jobs)
         representative = primary_path[-1]
-        if str(representative.id) not in matching_ids:
+        if completed_phase_filter and not (
+            completed_phase_filter & _completed_workflow_phases(primary_path)
+        ):
+            continue
+        if (
+            not include_comparisons
+            and representative.operation == "transcribe"
+            and representative.options.get("comparison_id") is not None
+        ):
+            continue
+        display_phase = display_phase_for_job(
+            representative.phase, representative.operation, representative.options
+        )
+        if operation_filter and representative.operation not in operation_filter:
+            continue
+        if phase_filter and display_phase not in phase_filter and not (
+            representative.phase == "complete" and "complete" in phase_filter
+        ):
+            continue
+        if state_filter and representative.state not in state_filter:
+            continue
+        if reason_filter and representative.reason_code not in reason_filter:
             continue
         projections.append((representative, root_id))
     projections.sort(
@@ -619,6 +572,9 @@ def translate_jobs(
             stage=(
                 "draft" if translation_mode == "draft_only" else "review"
             ),
+            provider=payload.provider,
+            model=payload.model,
+            upstream_provider=payload.upstream_provider,
         )
     except (OSError, UnicodeError, ValueError) as error:
         raise bad_request(error) from error
@@ -635,6 +591,9 @@ def draft_translate_jobs(
             payload.job_ids,
             prompt_category_id=payload.prompt_category_id,
             stage="draft",
+            provider=payload.provider,
+            model=payload.model,
+            upstream_provider=payload.upstream_provider,
         )
     except (OSError, UnicodeError, ValueError) as error:
         raise bad_request(error) from error
@@ -651,6 +610,9 @@ def review_translate_jobs(
             payload.job_ids,
             prompt_category_id=payload.prompt_category_id,
             stage="review",
+            provider=payload.provider,
+            model=payload.model,
+            upstream_provider=payload.upstream_provider,
         )
     except (OSError, UnicodeError, ValueError) as error:
         raise bad_request(error) from error
@@ -667,6 +629,7 @@ def external_review_jobs(
             payload.job_ids,
             provider=payload.provider,
             model=payload.model,
+            replace_subtitles=payload.replace_subtitles,
         )
     except (OSError, UnicodeError, ValueError) as error:
         raise bad_request(error) from error
@@ -686,13 +649,13 @@ def get_job(job_id: str, request: Request) -> dict[str, Any]:
         for candidate in all_jobs
         if candidate.options.get("pipeline_parent_job_id") == job.id
     ]
-    workflow_root_id = _workflow_root_id(job, jobs_by_id)
+    root_id = workflow_root_id(job, jobs_by_id)
     grouped_workflow_jobs = [
         candidate
         for candidate in all_jobs
-        if _workflow_root_id(candidate, jobs_by_id) == workflow_root_id
+        if workflow_root_id(candidate, jobs_by_id) == root_id
     ]
-    workflow_jobs = _workflow_primary_path(grouped_workflow_jobs)
+    workflow_jobs = workflow_primary_path(grouped_workflow_jobs)
     workflow_job_ids = {str(candidate.id) for candidate in workflow_jobs}
     workflow_history_jobs = sorted(
         (
@@ -712,7 +675,7 @@ def get_job(job_id: str, request: Request) -> dict[str, Any]:
         "job": job_payload(job),
         "parent_job": job_payload(parent) if parent is not None else None,
         "child_jobs": jobs_payload(children),
-        "workflow_root_job_id": workflow_root_id,
+        "workflow_root_job_id": root_id,
         "workflow_jobs": jobs_payload(workflow_jobs),
         "workflow_history_jobs": jobs_payload(workflow_history_jobs),
         "previous_subtitle_workflows": previous_subtitle_workflows,
@@ -731,6 +694,62 @@ def get_job(job_id: str, request: Request) -> dict[str, Any]:
             path.name for path in service.library.external_subtitles(job.source_rel)
         ],
     }
+
+
+@router.get("/jobs/{job_id}/transcript-reviews/latest")
+def latest_transcript_review(job_id: str, request: Request) -> dict[str, Any]:
+    service = service_from_request(request)
+    require_job(service, job_id)
+    try:
+        return {"review": service.transcript_reviews.view(job_id)}
+    except (OSError, ValueError) as error:
+        raise bad_request(error) from error
+
+
+@router.post("/jobs/{job_id}/transcript-reviews", status_code=202)
+def create_transcript_review(
+    job_id: str, payload: TranscriptReviewRequest, request: Request,
+) -> dict[str, Any]:
+    service = service_from_request(request)
+    require_job(service, job_id)
+    try:
+        return service.transcript_reviews.create(job_id, **payload.model_dump())
+    except (OSError, ValueError, ExternalServiceError) as error:
+        raise bad_request(error) from error
+
+
+@router.post("/jobs/{job_id}/transcript-reviews/{review_id}/resume", status_code=202)
+def resume_transcript_review(job_id: str, review_id: str, request: Request) -> dict[str, Any]:
+    service = service_from_request(request)
+    require_job(service, job_id)
+    try:
+        return service.transcript_reviews.resume(job_id, review_id)
+    except (OSError, ValueError) as error:
+        raise bad_request(error) from error
+
+
+@router.post("/jobs/{job_id}/transcript-reviews/{review_id}/apply")
+def apply_transcript_review(
+    job_id: str, review_id: str, payload: TranscriptReviewApplyRequest, request: Request,
+) -> dict[str, Any]:
+    service = service_from_request(request)
+    require_job(service, job_id)
+    try:
+        return service.transcript_reviews.apply(job_id, review_id, **payload.model_dump())
+    except (OSError, ValueError) as error:
+        raise bad_request(error) from error
+
+
+@router.post("/jobs/{job_id}/transcript-reviews/{review_id}/audio", status_code=202)
+def queue_transcript_review_audio(
+    job_id: str, review_id: str, payload: TranscriptReviewAudioRequest, request: Request,
+) -> dict[str, Any]:
+    service = service_from_request(request)
+    require_job(service, job_id)
+    try:
+        return service.transcript_reviews.queue_audio(job_id, review_id, payload.proposal_id)
+    except (OSError, ValueError) as error:
+        raise bad_request(error) from error
 
 
 @router.delete("/jobs/{job_id}", status_code=204)
@@ -800,8 +819,30 @@ def restart_translation(
             job_id,
             prompt_category_id=payload.prompt_category_id,
             transcript_revision_id=payload.transcript_revision_id,
+            model=payload.model,
+            upstream_provider=payload.upstream_provider,
         )
     except (OSError, UnicodeError, ValueError) as error:
+        raise bad_request(error) from error
+    return job_payload(job)
+
+
+@router.post("/jobs/{job_id}/reconfigure-translation")
+def reconfigure_translation(
+    job_id: str,
+    payload: ReconfigureTranslationRequest,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        job = service_from_request(request).reconfigure_interrupted_translation(
+            job_id,
+            prompt_selection=payload.prompt_selection,
+            provider=payload.provider,
+            model=payload.model,
+            restart_with_current_route=payload.restart_with_current_route,
+            use_translation_server=payload.use_translation_server,
+        )
+    except (OSError, ValueError) as error:
         raise bad_request(error) from error
     return job_payload(job)
 

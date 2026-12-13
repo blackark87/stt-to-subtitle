@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any, Mapping
 
 
 class JobPhase(StrEnum):
@@ -44,6 +45,7 @@ class JobReason(StrEnum):
     INVALID_INPUT = "invalid_input"
     AUTH_REQUIRED = "auth_required"
     RESOURCE_EXHAUSTED = "resource_exhausted"
+    VRAM_BUSY = "vram_busy"
     TRANSCRIPTION_PROCESSING_ERROR = "transcription_processing_error"
     INTERNAL_ERROR = "internal_error"
 
@@ -71,6 +73,7 @@ _RUNNING_PHASES = {
 }
 _WAITING_PHASES = {
     "audio_ready": JobPhase.TRANSCRIPTION,
+    "vram_waiting": JobPhase.TRANSCRIPTION,
     "transcribed": JobPhase.TRANSLATION,
     "translated": JobPhase.RENDER,
 }
@@ -130,6 +133,7 @@ def structured_state_from_legacy(
         return StructuredJobState(
             independent_phase or _WAITING_PHASES[status],
             JobState.WAITING,
+            JobReason.VRAM_BUSY if status == "vram_waiting" else None,
         )
     if status in _DONE_STATUSES:
         return StructuredJobState(
@@ -182,3 +186,31 @@ def structured_state_from_legacy(
             JobReason.INTERNAL_ERROR,
         )
     return StructuredJobState(phase, JobState.WAITING)
+
+
+def display_phase_for_job(
+    phase: str,
+    operation: str,
+    options: Mapping[str, Any],
+) -> str:
+    """Classify legacy translation jobs without changing their stored phase."""
+    if operation not in {"translate", "full"} or phase not in {
+        JobPhase.TRANSLATION, JobPhase.COMPLETE
+    }:
+        return phase
+    snapshot = options.get("translation_prompt")
+    if not isinstance(snapshot, Mapping):
+        return JobPhase.REVIEW_TRANSLATION if phase == JobPhase.COMPLETE else phase
+    mode = snapshot.get("translation_mode")
+    if mode == "draft_only":
+        return JobPhase.DRAFT_TRANSLATION
+    if mode == "review_existing":
+        return JobPhase.REVIEW_TRANSLATION
+    if mode == "draft_and_review":
+        return JobPhase.REVIEW_TRANSLATION if phase == JobPhase.COMPLETE else phase
+    rounds = snapshot.get("review_rounds")
+    if snapshot.get("target_stage") == "draft" or (
+        type(rounds) in {int, float} and rounds == 0
+    ):
+        return JobPhase.DRAFT_TRANSLATION
+    return JobPhase.REVIEW_TRANSLATION if phase == JobPhase.COMPLETE else phase

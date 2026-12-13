@@ -4,9 +4,12 @@ import Link from "next/link";
 import { use, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { Icon } from "@/components/Icon";
+import { configuredModels, TranslationAction } from "@/components/TranslationAction";
+import { ExternalReviewSubtitleDialog } from "@/components/ExternalReviewSubtitleDialog";
 import { Freshness } from "@/components/Freshness";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
 import { ResultPlayer } from "@/components/ResultPlayer";
+import { TranscriptReviewPanel } from "@/components/TranscriptReviewPanel";
 import {
   SubtitleTimelineEditor,
   type SubtitleTimelineCue,
@@ -261,6 +264,12 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [promptId, setPromptId] = useState("");
   const [externalModelKey, setExternalModelKey] = useState("");
+  const [externalReviewSelection, setExternalReviewSelection] = useState<{
+    provider: ExternalModelProvider;
+    model: string;
+  } | null>(null);
+  const [retryPromptSelection, setRetryPromptSelection] = useState("");
+  const [retryExternalModelKey, setRetryExternalModelKey] = useState("");
   const [translationPhase, setTranslationPhase] = useState<TranslationPhaseKey | null>(null);
   const [expandedDiffId, setExpandedDiffId] = useState<string | null>(null);
   const [editingSegmentId, setEditingSegmentId] = useState<string | null>(null);
@@ -326,7 +335,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
           : "draft";
       refs.push({
         phase,
-        label: phase === "external" ? "3차" : phase === "review" ? "2차" : "1차",
+        label: phase === "external" ? "외부 검토" : phase === "review" ? "2차" : "1차",
         jobId: job.id,
         generationId: ownGenerationId,
       });
@@ -575,7 +584,8 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
     detail?.translation_generations ?? [],
   );
   const existingDraftJob = detail?.child_jobs.find(
-    (candidate) => candidate.operation === "draft_translate",
+    (candidate) => candidate.operation === "draft_translate"
+      && String(candidate.options.input_transcript_revision_id || "base") === transcriptRevisionId,
   );
   const existingReviewJob = detail?.child_jobs.find((candidate) => (
     candidate.operation === "review_translate"
@@ -598,7 +608,8 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
     )
   ));
   const isDraftSource = job?.operation === "transcribe"
-    && job.status === "transcription_completed";
+    && job.status === "transcription_completed"
+    && !job.options.transcript_review_audio;
   const isReviewSource = job?.status === "completed" && (
     job.operation === "draft_translate"
     || (["translate", "full"].includes(job.operation) && jobTranslationMode(job) === "draft_only")
@@ -609,30 +620,27 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
     && job.status === "completed";
   const canExternalReview = isExternalReviewSource
     && !existingExternalReviewJob;
-  const externalModels = (settings.data?.external_models ?? []).flatMap((profile) =>
-    profile.configured && profile.selected_model
-      ? [{
-        key: `${profile.provider}\u0000${profile.selected_model}`,
-        provider: profile.provider,
-        model: profile.selected_model,
-      }]
-      : [],
-  );
-  const effectiveExternalModelKey = externalModels.some(
-    (item) => item.key === externalModelKey,
-  )
-    ? externalModelKey
-    : externalModels.length === 1
-      ? externalModels[0]?.key ?? ""
-      : "";
-  const [externalProvider = "", externalModel = ""] =
-    effectiveExternalModelKey.split("\u0000");
+  const externalModels = configuredModels(settings.data?.external_models);
+  const selectedComparison = externalModels.find((item) => item.key === externalModelKey)
+    ?? (!externalModelKey && externalModels.length === 1 ? externalModels[0] : undefined);
   const workflowJobs = detail?.workflow_jobs ?? (job ? [job] : []);
+  const canReconfigureTranslation = Boolean(
+    job
+    && ["translate", "full", "draft_translate", "review_translate", "external_review"].includes(job.operation)
+    && ["paused", "blocked", "stopped", "failed"].includes(job.state),
+  );
+  const retryExternal = externalModels.find((item) => item.key === retryExternalModelKey);
+  const retryOnServer = retryExternalModelKey === "server";
+  const retryUnavailable = Boolean(retryExternalModelKey && !retryOnServer && !retryExternal);
+  const promptSnapshot = job?.options.translation_prompt;
+  const currentPrompt = promptSnapshot && typeof promptSnapshot === "object"
+    ? promptSnapshot as Record<string, unknown> : null;
   const workflowHistoryJobs = detail?.workflow_history_jobs ?? [];
   const previousSubtitleWorkflows = detail?.previous_subtitle_workflows ?? [];
   const visibleSubtitleWorkflows = subtitleHistoryExpanded
     ? previousSubtitleWorkflows
     : previousSubtitleWorkflows.slice(0, SUBTITLE_HISTORY_PREVIEW_LIMIT);
+  const phaseTranslation = job?.operation === "draft_translate" || job?.operation === "review_translate";
   const jobExternalModel = job?.options.external_model;
   const jobExternalSelection = (
     jobExternalModel
@@ -643,6 +651,8 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
     ? {
       provider: String(jobExternalModel.provider),
       model: String(jobExternalModel.model),
+      pin: "upstream_provider" in jobExternalModel ? String(jobExternalModel.upstream_provider) : "",
+      zdr: "zdr" in jobExternalModel && jobExternalModel.zdr === true,
     }
     : null;
   const playerContent = job ? (
@@ -665,6 +675,20 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
         active={refreshing || transcribers.refreshing || prompts.refreshing || settings.refreshing || artifactLoading || busy}
         message={busy ? "작업 요청을 처리하는 중입니다" : artifactLoading ? "작업 산출물을 불러오는 중입니다" : "작업 정보를 불러오는 중입니다"}
       />
+      <ExternalReviewSubtitleDialog
+        open={externalReviewSelection !== null}
+        count={1}
+        onDismiss={() => setExternalReviewSelection(null)}
+        onChoose={(replaceSubtitles) => {
+          const selection = externalReviewSelection;
+          setExternalReviewSelection(null);
+          if (!selection) return;
+          void act(async () => {
+            await api.externalReviewJobs([id], selection.provider, selection.model, replaceSubtitles);
+            setActionNotice("외부 검토를 요청했습니다.");
+          });
+        }}
+      />
       <header className="topbar">
         <Link className="btn sec" href="/jobs">
           <Icon name="chevron_left" size={14} />
@@ -685,10 +709,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
 
         <section className="card progress-overview" aria-labelledby="job-progress-title">
           <div className="card-head">
-            <div>
-              <h2 id="job-progress-title">작업 진행</h2>
-              <span className="sub" title={job ? jobProgressLabel(job) : "불러오는 중"}>{job ? jobProgressLabel(job) : "불러오는 중"}</span>
-            </div>
+            <h2 id="job-progress-title">{job ? operationLabel(job.operation) : "작업 진행"}</h2>
             <div className="btns">
               {canDraft || canReview ? (
                 <select
@@ -705,12 +726,17 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 </select>
               ) : null}
               {canDraft ? (
-                <button type="button" className="btn" disabled={busy || !promptId} onClick={() => void act(async () => {
-                  await api.draftTranslateJobs([id], promptId);
-                  setActionNotice("독립된 1차 번역 작업을 생성했습니다.");
-                })}>
-                  <Icon name="play" size={14} />1차 번역
-                </button>
+                <TranslationAction
+                  key={id}
+                  stage="draft"
+                  models={externalModels}
+                  busy={busy}
+                  promptId={promptId}
+                  onStart={(model) => void act(async () => {
+                    await api.draftTranslateJobs([id], promptId, model);
+                    setActionNotice("1차 번역을 요청했습니다. 완료되면 영상 옆에 SRT와 ASS가 저장됩니다.");
+                  })}
+                />
               ) : null}
               {isDraftSource && existingDraftJob ? (
                 <Link
@@ -722,18 +748,23 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 </Link>
               ) : null}
               {canReview ? (
-                <button type="button" className="btn" disabled={busy || !promptId} onClick={() => void act(async () => {
-                  await api.reviewTranslateJobs([id], promptId);
-                  setActionNotice("독립된 2차 번역 작업을 생성했습니다.");
-                })}>
-                  <Icon name="play" size={14} />2차 번역
-                </button>
+                <TranslationAction
+                  key={id}
+                  stage="review"
+                  models={externalModels}
+                  busy={busy}
+                  promptId={promptId}
+                  onStart={(model) => void act(async () => {
+                    await api.reviewTranslateJobs([id], promptId, model);
+                    setActionNotice("2차 번역을 요청했습니다. 완료되면 1차 자막을 백업하고 교체합니다.");
+                  })}
+                />
               ) : null}
               {isReviewSource && existingReviewJob ? (
                 <Link
                   className="btn sec"
                   href={`/jobs/${encodeURIComponent(existingReviewJob.id)}`}
-                  title="현재 1차 번역 generation에서 생성된 기존 2차 번역 작업으로 이동합니다."
+                  title="현재 1차 번역 버전에 연결된 2차 번역 작업으로 이동합니다."
                 >
                   <Icon name="chevron_right" size={14} />2차 번역 보기
                 </Link>
@@ -742,25 +773,19 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 <select
                   className="ctl sm"
                   aria-label="외부 검토 모델"
-                  value={effectiveExternalModelKey}
+                  value={selectedComparison?.key ?? ""}
                   disabled={busy}
                   onChange={(event) => setExternalModelKey(event.target.value)}
                 >
                   <option value="">설정된 외부 모델 선택</option>
                   {externalModels.map((item) => (
-                    <option key={item.key} value={item.key}>{item.provider} · {item.model}</option>
+                    <option key={item.key} value={item.key}>{item.label}</option>
                   ))}
                 </select>
               ) : null}
               {canExternalReview ? (
-                <button type="button" className="btn" disabled={busy || !externalModel} onClick={() => void act(async () => {
-                  await api.externalReviewJobs(
-                    [id],
-                    externalProvider as ExternalModelProvider,
-                    externalModel,
-                  );
-                  setActionNotice("독립된 외부 모델 검토 작업을 생성했습니다.");
-                })}>
+                <button type="button" className="btn" disabled={busy || !selectedComparison}
+                  onClick={() => selectedComparison && setExternalReviewSelection(selectedComparison)}>
                   <Icon name="play" size={14} />외부 모델 검토
                 </button>
               ) : null}
@@ -768,7 +793,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 <Link
                   className="btn sec"
                   href={`/jobs/${encodeURIComponent(existingExternalReviewJob.id)}`}
-                  title="현재 2차 번역 generation에서 생성된 기존 외부 검토 작업으로 이동합니다."
+                  title="현재 2차 번역 버전에 연결된 외부 검토 작업으로 이동합니다."
                 >
                   <Icon name="chevron_right" size={14} />외부 검토 보기
                 </Link>
@@ -800,68 +825,146 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
           </div>
           <div className="card-body progress-body">
             <div>
-              <span className="eyebrow">현재 작업 진행</span>
               <strong>{job ? jobProgressLabel(job) : "확인 중"}</strong>
-              {job ? <span className="muted">작업 종류: {operationLabel(job.operation)} · 상태: {stateText}</span> : null}
               {assignedRuntime ? <span className="muted">전사 서버: {assignedRuntime} <span className="code">({job?.transcriber_id})</span></span> : null}
               {jobExternalSelection ? (
                 <span className="muted">
-                  외부 검토 모델: {jobExternalSelection.provider} · <span className="code">{jobExternalSelection.model}</span>
+                  {jobExternalSelection.provider} · <span className="code">{jobExternalSelection.model}</span>
+                  {jobExternalSelection.pin && ` · ${jobExternalSelection.pin}`}
+                  {jobExternalSelection.zdr && " · ZDR"}
                 </span>
               ) : null}
               {job?.reason_code ? <span className="reason-text" title={reasonLabel(job.reason_code) ?? undefined}>{reasonLabel(job.reason_code)}</span> : null}
             </div>
             <div className="progress-measure">
-              <span>{progress == null ? "진행률 계산 중" : `${progress}%`}</span>
+              <span>{progress == null ? "진행률 미제공" : `${progress}%`}</span>
               <progress max={100} value={progress ?? undefined} aria-label="작업 진행률" />
             </div>
           </div>
         </section>
 
-        {workflowJobs.length > 1 ? (
-          <section className="card" aria-labelledby="lineage-title">
+        {canReconfigureTranslation && job ? (
+          <section className="card" aria-labelledby="retry-configuration-title">
             <div className="card-head">
               <div>
-                <h2 id="lineage-title">같은 영상 작업 · 단계 실행 이력</h2>
-                <span className="sub">하나의 영상 흐름 · {workflowJobs.length}개 단계 실행 기록</span>
+                <h2 id="retry-configuration-title">중단 작업 설정 변경</h2>
+                <span className="sub">{job.operation === "external_review"
+                  ? "외부 모델을 변경해 같은 1차·2차 결과를 다시 검토합니다."
+                  : "선택한 모델과 프롬프트로 같은 단계의 번역을 다시 실행합니다."} 기존 실행 기록은 보존됩니다.</span>
               </div>
             </div>
-            <div className="workflow-stage-list">
+            <form className="card-body settings-editor" onSubmit={(event) => {
+              event.preventDefault();
+              void act(async () => {
+                if (job.operation === "external_review") {
+                  if (!retryExternal) return;
+                  await api.reconfigureTranslation(id, { provider: retryExternal.provider, model: retryExternal.model });
+                } else {
+                  await api.reconfigureTranslation(id, {
+                    prompt_selection: retryPromptSelection || null,
+                    restart_with_current_route: true,
+                    ...(retryExternal
+                      ? { provider: retryExternal.provider, model: retryExternal.model }
+                      : { use_translation_server: retryOnServer }),
+                  });
+                }
+                setRetryPromptSelection("");
+                setRetryExternalModelKey("");
+                setActionNotice(job.operation === "external_review" ? "외부 검토를 다시 시작했습니다." : "번역을 다시 시작했습니다.");
+              });
+            }}>
+              {(job.operation === "external_review" || phaseTranslation) && (
+                <label className="f">
+                  <span className="lb">{job.operation === "external_review" ? "재시도할 외부 검토 모델" : "재시도할 번역 모델"}</span>
+                  <select className="ctl" value={retryExternalModelKey} disabled={busy}
+                    onChange={(event) => setRetryExternalModelKey(event.target.value)}>
+                    <option value="">{job.operation === "external_review" ? "새 외부 검토 모델 선택"
+                      : jobExternalSelection ? `현재 모델 유지 · ${jobExternalSelection.provider} · ${jobExternalSelection.model}`
+                        : "번역 서버 자동 배정"}</option>
+                    {retryUnavailable && <option disabled value={retryExternalModelKey}>이전 모델 사용 불가 · 다시 선택하세요</option>}
+                    {phaseTranslation && jobExternalSelection && <option value="server">번역 서버 자동 배정</option>}
+                    {externalModels.map((item) => (
+                      <option key={item.key} value={item.key}>{item.label}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+              {job.operation !== "external_review" && (
+                <>
+                  <p className="m">현재 프롬프트: {String(currentPrompt?.category_name || "기존 설정")} · v{String(currentPrompt?.revision_number || "기존")}</p>
+                  <label className="f">
+                    <span className="lb">재시도할 프롬프트 버전</span>
+                    <select className="ctl" value={retryPromptSelection} disabled={busy}
+                      onChange={(event) => setRetryPromptSelection(event.target.value)}>
+                      <option value="">현재 버전 유지</option>
+                      {(prompts.data?.items ?? []).filter((category) => !category.archived).flatMap((category) =>
+                        (category.revisions ?? [{ id: category.prompt_revision_id, revision_number: category.prompt_revision_number }]).map((revision) => (
+                          <option key={revision.id} value={`${category.id}@${revision.id}`}>
+                            {category.name} · v{revision.revision_number}{revision.id === category.prompt_revision_id ? " (현재)" : ""}
+                          </option>
+                        )),
+                      )}
+                    </select>
+                  </label>
+                </>
+              )}
+              <div className="btns">
+                <button type="submit" className="btn" disabled={busy || retryUnavailable || (job.operation === "external_review" && !retryExternal)}>
+                  <Icon name="refresh" size={14} />{job.operation === "external_review" ? "외부 검토 재시도" : retryPromptSelection || retryExternalModelKey ? "설정 변경 후 재시도" : "현재 모델로 다시 번역"}
+                </button>
+              </div>
+            </form>
+          </section>
+        ) : null}
+
+        {(isDraftSource || Boolean(job?.operation === "full"
+          && ["transcribed", "translation_paused"].includes(job.status)
+          && job.options.automatic_transcript_review)) && <TranscriptReviewPanel
+          key={id}
+          jobId={id}
+          profiles={settings.data?.external_models ?? []}
+          settings={settings.data?.transcript_review}
+          onApplied={refresh}
+          onSeek={(seconds) => {
+            const video = videoRef.current;
+            if (!video) return;
+            video.currentTime = seconds;
+            video.scrollIntoView({ block: "center" });
+            void video.play().catch(() => undefined);
+          }}
+        />}
+
+        {workflowJobs.length > 1 ? (
+          <nav className="card" aria-label="작업 단계 이동">
+            <ol className="workflow-progress" aria-label="이 영상의 단계 진행 상태">
               {workflowJobs.map((workflowJob) => {
                 const workflowState = asJobState(workflowJob.state);
                 const isCurrentJob = workflowJob.id === id;
                 return (
-                  <Link
+                  <li
                     key={workflowJob.id}
-                    href={`/jobs/${workflowJob.id}`}
-                    className={isCurrentJob ? "workflow-stage-link is-current" : "workflow-stage-link"}
-                    aria-current={isCurrentJob ? "page" : undefined}
+                    className={`workflow-progress-step${isCurrentJob ? " is-current" : ""}${workflowState === "done" ? " is-done" : ""}`}
                     title={`${operationLabel(workflowJob.operation)} · ${workflowJob.id}`}
                   >
-                    <span className="workflow-stage-copy">
+                    <Link
+                      className="workflow-progress-copy"
+                      href={`/jobs/${encodeURIComponent(workflowJob.id)}`}
+                      aria-current={isCurrentJob ? "page" : undefined}
+                    >
+                      <span className="workflow-progress-dot" aria-hidden="true" />
                       <strong>{operationLabel(workflowJob.operation)}</strong>
-                      <span className="code">{workflowJob.id.slice(0, 8)}</span>
-                    </span>
-                    <span className={workflowState ? BADGE_CLASS[workflowState] : "b"}>
-                      {jobStateLabel(workflowJob)}
-                    </span>
-                  </Link>
+                      <small>{jobStateLabel(workflowJob)}{isCurrentJob ? " · 현재" : ""}</small>
+                    </Link>
+                  </li>
                 );
               })}
-            </div>
-          </section>
+            </ol>
+          </nav>
         ) : null}
 
         {workflowHistoryJobs.length ? (
-          <section className="card" aria-labelledby="lineage-history-title">
-            <div className="card-head">
-              <div>
-                <h2 id="lineage-history-title">과거 분기 이력</h2>
-                <span className="sub">
-                  현재 계보와 이어지지 않아 단계 집계에서 제외된 실행 · {workflowHistoryJobs.length}건
-                </span>
-              </div>
-            </div>
+          <details className="card disclosure">
+            <summary>이전 작업 <span className="n">{workflowHistoryJobs.length}</span></summary>
             <div className="workflow-stage-list">
               {workflowHistoryJobs.map((workflowJob) => {
                 const workflowState = asJobState(workflowJob.state);
@@ -885,14 +988,12 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 );
               })}
             </div>
-          </section>
+          </details>
         ) : null}
 
         {previousSubtitleWorkflows.length ? (
-          <section className="card" aria-labelledby="subtitle-history-title">
-            <div className="card-head">
-              <h2 id="subtitle-history-title">과거 자막 생성 이력</h2>
-            </div>
+          <details className="card disclosure">
+            <summary>자막 생성 이력 <span className="n">{previousSubtitleWorkflows.length}</span></summary>
             <div className="subtitle-history-columns" aria-hidden="true">
               <span>작업 일시</span>
               <span>전사 모델</span>
@@ -977,7 +1078,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 </button>
               </div>
             ) : null}
-          </section>
+          </details>
         ) : null}
 
         <div className="detail-layout" ref={detailLayoutRef} hidden={timelineEditorOpen}>
@@ -998,7 +1099,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
             </div>
           </section>
 
-          <section className="card cue-card">
+          <section className={`card cue-card${selectedTranslationPhase ? " has-feedback" : ""}`}>
             <div className="card-head cue-card-head">
               <div>
                 <h2>{job?.operation === "transcribe"
@@ -1071,6 +1172,12 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                 </div>
               ) : null}
             </div>
+            {selectedTranslationPhase ? (
+              <p className="cue-feedback-help">
+                <strong>번역 수정 피드백</strong> · 문장을 눌러 “선택 차수 편집”에서
+                수정하고 저장하면 피드백으로 기록됩니다.
+              </p>
+            ) : null}
             <div className="cue-scroll" ref={cueScrollRef}>
               {artifactError ? <p className="notice error" role="alert">{artifactError}</p> : null}
               {translationLineage?.error ? <p className="notice error" role="alert">번역 단계 결과를 불러오지 못했습니다: {translationLineage.error}</p> : null}
@@ -1128,7 +1235,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                           <span className="cue-diff-affordance" aria-hidden="true">
                             {diffExpanded
                               ? "비교·편집 닫기"
-                              : canShowDiff ? "비교·편집" : "편집"}
+                              : canShowDiff ? "문장 수정·비교" : "문장 수정"}
                           </span>
                         ) : null}
                       </>
@@ -1159,7 +1266,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                                 className="cue-copy cue-diff-trigger"
                                 aria-expanded={diffExpanded}
                                 aria-controls={diffPanelId}
-                                aria-label={`${timecode(segment.start)} 자막 비교와 편집 ${diffExpanded ? "닫기" : "열기"}`}
+                                aria-label={`${timecode(segment.start)} 번역 문장 수정과 비교 ${diffExpanded ? "닫기" : "열기"}`}
                                 onClick={() => {
                                   setExpandedDiffId(diffExpanded ? null : segment.id);
                                   if (diffExpanded) setEditingSegmentId(null);
@@ -1236,7 +1343,7 @@ export default function JobDetailPage({ params }: { params: Promise<{ id: string
                                       }}
                                     />
                                     <span className="cue-edit-help">
-                                      수정본은 새 generation으로 보존됩니다. 다음 차수는 다시 실행되지 않으며, 위의 자막 파일 생성 버튼을 누르기 전까지 미디어 파일은 바뀌지 않습니다.
+                                      수정본은 새 버전으로 저장합니다. 영상에 반영하려면 자막 파일 생성을 누르세요. 후속 번역은 직접 실행합니다.
                                     </span>
                                     <div className="btns">
                                       <button

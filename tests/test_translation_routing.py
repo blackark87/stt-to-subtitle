@@ -216,7 +216,7 @@ class TranslationServerGroupStoreTests(unittest.TestCase):
                 )
                 connection.execute(
                     "INSERT INTO translation_servers VALUES "
-                    "('single', 'single', 'http://single.test/v1', '', 1, 1, 0, 0, ?, 1, 1, 1)",
+                    "('single', 'single', 'http://single.test/v1', '', 1, 3, 0, 0, ?, 1, 1, 1)",
                     (json.dumps(["provider-specific-model"]),),
                 )
 
@@ -225,6 +225,8 @@ class TranslationServerGroupStoreTests(unittest.TestCase):
 
             self.assertEqual(selected["exact"], DRAFT_MODEL)
             self.assertEqual(selected["single"], "provider-specific-model")
+            self.assertEqual(store.get("single").capacity, 1)
+            self.assertEqual(store.get("single").workers_per_job, 3)
 
     def test_server_model_must_come_from_that_server(self) -> None:
         with TemporaryDirectory() as directory:
@@ -336,6 +338,34 @@ class BackendTranslationRoutingTests(unittest.TestCase):
             self.assertFalse(groups[1]["servers"][0]["enabled"])
             self.assertFalse(groups[0]["servers"][0]["thinking_enabled"])
             self.assertNotIn("token", groups[0]["servers"][0])
+
+    def test_removing_server_during_request_retires_it_from_routing(self) -> None:
+        with TemporaryDirectory() as directory:
+            routing = self.routing(Path(directory))
+            server = routing.stores["draft"].create(
+                name="추가 서버",
+                base_url="http://extra.test/v1",
+                token="",
+                enabled=True,
+                capacity=1,
+                workers_per_job=2,
+                selected_model="extra-model",
+                models=("extra-model",),
+            )
+            routing._active_requests[("draft", server.id)] = 1
+
+            routing.delete_server("draft", server.id)
+
+            self.assertIsNone(routing.stores["draft"].get(server.id))
+            self.assertNotIn(
+                server.id,
+                [
+                    candidate.id
+                    for candidate in routing.available_job_servers(
+                        "draft", "live"
+                    )
+                ],
+            )
 
     def test_worker_limit_uses_the_requested_translation_stage(self) -> None:
         with TemporaryDirectory() as directory:
@@ -1114,6 +1144,49 @@ class BackendTranslationRoutingTests(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertEqual(failures, [])
             unload.assert_called_once_with()
+            routing.release_stt_hard_breaker()
+
+    def test_request_barrier_drains_without_unloading_translation_models(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as directory:
+            routing = self.routing(
+                Path(directory),
+                stt_hard_breaker_hosts=("builtin.test",),
+            )
+            key = ("draft", "builtin")
+            with routing._condition:
+                routing._active_requests[key] = 1
+            completed = threading.Event()
+            results: list[dict[str, object]] = []
+
+            def engage() -> None:
+                results.append(
+                    routing.engage_stt_request_barrier(
+                        deadline=time.monotonic() + 1,
+                    )
+                )
+                completed.set()
+
+            with patch.object(routing, "_unload_ollama_models") as unload:
+                thread = threading.Thread(target=engage)
+                thread.start()
+                deadline = time.monotonic() + 1
+                while not routing.hard_breaker_active():
+                    self.assertLess(time.monotonic(), deadline)
+                    time.sleep(0.01)
+                self.assertFalse(completed.is_set())
+                with routing._condition:
+                    routing._active_requests[key] = 0
+                    routing._condition.notify_all()
+                thread.join(timeout=1)
+
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(
+                results,
+                [{"enabled": True, "hosts": ["builtin.test"]}],
+            )
+            unload.assert_not_called()
             routing.release_stt_hard_breaker()
 
     def test_hard_breaker_fails_closed_when_ollama_cannot_be_verified(

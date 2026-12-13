@@ -8,6 +8,7 @@ from typing import Any, Mapping, Sequence
 
 from fastapi import HTTPException, Request
 
+from .job_state import display_phase_for_job
 from .job_store import PipelineJob
 from .orchestrator import SubtitleOrchestrator
 from .time_display import format_kst_iso
@@ -34,6 +35,9 @@ def public_value(value: Any) -> Any:
 
 def job_payload(job: PipelineJob) -> dict[str, Any]:
     payload = asdict(job)
+    payload["display_phase"] = display_phase_for_job(
+        job.phase, job.operation, job.options
+    )
     payload["transcriber_id"] = payload.pop("stt_runtime_id", None)
     payload["created_at"] = format_kst_iso(job.created_at)
     payload["updated_at"] = format_kst_iso(job.updated_at)

@@ -5,10 +5,8 @@ import { useCallback, useMemo, useState } from "react";
 import { Freshness } from "@/components/Freshness";
 import { Icon } from "@/components/Icon";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
-import { api, type GpuDevice, type LibraryProgressSegment, type PipelineJob } from "@/lib/api";
+import { api, type GpuDevice, type PipelineJob } from "@/lib/api";
 import {
-  PHASE_LABEL,
-  PUBLIC_JOB_PHASES,
   STATE_LABEL,
   asJobState,
   canResumeTranslation,
@@ -21,13 +19,10 @@ import { jobStageLabel } from "@/lib/jobPresentation";
 import { useLiveQuery } from "@/lib/useLiveQuery";
 
 const DASHBOARD_INTERVAL_MS = 5000;
-const PIPELINE_PHASES = PUBLIC_JOB_PHASES;
 const COMPLETED_PHASE_QUERY = [
-  "operation=draft_translate",
-  "operation=review_translate",
-  "operation=external_review",
-  "operation=translate",
-  "operation=full",
+  "phase=draft_translation",
+  "phase=review_translation",
+  "phase=external_review",
 ].join("&");
 const INTERRUPTED_STATES: readonly {
   state: Extract<JobState, "paused" | "blocked" | "stopped" | "failed">;
@@ -47,22 +42,6 @@ const BADGE_CLASS: Record<JobState, string> = {
   stopped: "b hold dot",
   failed: "b bad dot",
   done: "b ok dot",
-};
-
-const LIBRARY_SEGMENT_CLASS: Record<LibraryProgressSegment["state"], string> = {
-  done: "s-ok",
-  running: "s-run",
-  waiting: "s-wait",
-  attention: "s-bad",
-  unprocessed: "s-idle",
-};
-
-const LIBRARY_SEGMENT_LABEL: Record<LibraryProgressSegment["state"], string> = {
-  done: "자막 완료",
-  running: "진행 중",
-  waiting: "대기",
-  attention: "확인 필요",
-  unprocessed: "미처리",
 };
 
 function jobPercent(job: PipelineJob): number | null {
@@ -157,16 +136,32 @@ function completedPrompt(job: PipelineJob): { name: string; version: string } {
   };
 }
 
+function runningStageOrder(job: PipelineJob): number {
+  if (job.phase === "transcription") return 0;
+  if (job.phase === "draft_translation" || job.operation === "draft_translate") return 1;
+  if (job.phase === "review_translation" || job.operation === "review_translate") return 2;
+  if (job.phase === "external_review" || job.operation === "external_review") return 3;
+  return 4;
+}
+
 export default function DashboardPage() {
   const fetcher = useCallback(() => api.dashboard(), []);
   const { data, status, error, updatedAt, refreshing, refresh } = useLiveQuery(fetcher, DASHBOARD_INTERVAL_MS);
-  const libraryProgress = useLiveQuery(useCallback(() => api.libraryProgress(), []), 60000);
   const transcribers = useLiveQuery(useCallback(() => api.transcribers(), []), 60000);
   const [actingId, setActingId] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [ollamaOpen, setOllamaOpen] = useState(false);
+  const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  const [ollamaBusy, setOllamaBusy] = useState(false);
+  const [ollamaError, setOllamaError] = useState<string | null>(null);
+  const [ollamaMessage, setOllamaMessage] = useState<string | null>(null);
 
   const active = data?.active_jobs ?? data?.recent_jobs ?? [];
-  const running = active.filter((job) => job.state === "running");
+  const running = active.filter((job) => job.state === "running").sort((a, b) => (
+    runningStageOrder(a) - runningStageOrder(b)
+    || a.created_at.localeCompare(b.created_at)
+    || a.id.localeCompare(b.id)
+  ));
   const waiting = active.filter((job) => job.state === "waiting");
   const completed = data?.recent_completed ?? (data?.recent_jobs ?? []).filter((job) => job.status === "completed");
   const counts = data?.state_counts ?? {};
@@ -198,17 +193,48 @@ export default function DashboardPage() {
     }
   };
 
+  const toggleOllamaModels = async () => {
+    if (ollamaOpen) {
+      setOllamaOpen(false);
+      return;
+    }
+    setOllamaOpen(true);
+    setOllamaBusy(true);
+    setOllamaError(null);
+    setOllamaMessage(null);
+    try {
+      setOllamaModels((await api.loadedOllamaModels()).models);
+    } catch (reason) {
+      setOllamaError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setOllamaBusy(false);
+    }
+  };
+
+  const unloadOllamaModel = async (model: string) => {
+    setOllamaBusy(true);
+    setOllamaError(null);
+    setOllamaMessage(null);
+    try {
+      const result = await api.unloadOllamaModel(model);
+      setOllamaModels(result.models);
+      setOllamaMessage(result.unloaded ? `${model} 언로드 완료` : `${model}이 다시 로드되었습니다.`);
+      await refresh();
+    } catch (reason) {
+      setOllamaError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setOllamaBusy(false);
+    }
+  };
+
   return (
     <>
       <LoadingOverlay
-        active={refreshing || libraryProgress.refreshing || transcribers.refreshing || actingId != null}
+        active={refreshing || transcribers.refreshing || actingId != null}
         message={actingId != null ? "작업 요청을 처리하는 중입니다" : "운영 현황을 불러오는 중입니다"}
       />
       <header className="topbar">
-        <div className="page-title">
-          <h1>대시보드</h1>
-          <p>전사·번역·자막 생성 상태를 한눈에 확인합니다.</p>
-        </div>
+        <h1>대시보드</h1>
         <span className="topbar-spacer" />
         <Freshness status={status} updatedAt={updatedAt} error={error} refreshing={refreshing} />
         <button type="button" className="btn sec" disabled={refreshing} onClick={() => void refresh()}>
@@ -230,71 +256,38 @@ export default function DashboardPage() {
 
         <section className="summary-grid" aria-label="작업 상태 요약" hidden={!data}>
           <Link href="/jobs?state=running" className="summary-card running">
-            <span>진행 중</span><strong>{counts.running ?? 0}</strong><small>현재 처리 중인 작업</small>
+            <span>진행 중</span><strong>{counts.running ?? 0}</strong>
           </Link>
           <Link href="/jobs?state=waiting" className="summary-card waiting">
-            <span>대기</span><strong>{counts.waiting ?? 0}</strong><small>처리를 기다리는 작업</small>
+            <span>대기</span><strong>{counts.waiting ?? 0}</strong>
           </Link>
           {INTERRUPTED_STATES.map(({ state: interruptedState, description }) => (
             <Link
               href={`/jobs?state=${interruptedState}`}
               className={interruptedState === "failed" ? "summary-card attention" : "summary-card hold"}
+              title={description}
               key={interruptedState}
             >
               <span>{STATE_LABEL[interruptedState]}</span>
               <strong>{counts[interruptedState] ?? 0}</strong>
-              <small>{description}</small>
             </Link>
           ))}
-          <Link href="/jobs?state=done&operation=transcribe" className="summary-card complete">
-            <span>전사 완료</span><strong>{completionCounts.transcription}</strong><small>전사만 완료된 작업</small>
+          <Link href="/jobs?state=done&phase=transcription" className="summary-card complete">
+            <span>전사 완료</span><strong>{completionCounts.transcription}</strong>
           </Link>
           <Link href={`/jobs?state=done&${COMPLETED_PHASE_QUERY}`} className="summary-card complete">
-            <span>후속 단계 완료</span><strong>{completionCounts.subtitle}</strong><small>번역·검토 작업 완료</small>
+            <span>번역·검토 완료</span><strong>{completionCounts.subtitle}</strong>
           </Link>
         </section>
 
         {actionError ? <p className="notice error" role="alert">{actionError}</p> : null}
 
-        <section className="card pipeline-card" aria-labelledby="pipeline-title" hidden={!data}>
-          <div className="card-head">
-            <div><h2 id="pipeline-title">현재 파이프라인</h2><span className="sub" title="실행 작업의 현재 단계를 기준으로 표시합니다.">실행 작업의 현재 단계를 기준으로 표시합니다.</span></div>
-            <span className="b run">{running.length}건 실행 중</span>
-          </div>
-          <div className="card-body pipeline-grid">
-            {PIPELINE_PHASES.map((phase) => {
-              const jobs = running.filter((job) => job.phase === phase);
-              const primary = jobs[0];
-              const pct = primary ? jobPercent(primary) : null;
-              return (
-                <div className={primary ? "pipeline-stage is-active" : "pipeline-stage"} key={phase}>
-                  <div className="pipeline-stage-head">
-                    <span className="eyebrow">{PHASE_LABEL[phase]}</span>
-                    <span className={primary ? "b run dot" : "b"}>{primary ? `${jobs.length}건 실행` : "유휴"}</span>
-                  </div>
-                  {primary ? (
-                    <>
-                      <Link className="pipeline-job" title={primary.source_rel} href={`/jobs/${encodeURIComponent(primary.id)}`}>{fileName(primary.source_rel)}</Link>
-                      <span className="muted truncate" title={parentPath(primary.source_rel)}>{parentPath(primary.source_rel)}</span>
-                      {phase === "transcription" && runtimeLabel(primary) ? <span className="muted truncate" title={`전사 서버 ${runtimeLabel(primary)}`}>전사 서버 · {runtimeLabel(primary)}</span> : null}
-                      <div className="progress-line">
-                        <progress max={100} value={pct ?? undefined} aria-label={`${PHASE_LABEL[phase]} 진행률`} />
-                        <span>{pct == null ? "—" : `${pct}%`}</span>
-                      </div>
-                    </>
-                  ) : <span className="pipeline-idle-copy">실행 중인 작업이 없습니다.</span>}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
         <div className="dashboard-layout" hidden={!data}>
           <div className="dashboard-main">
             <section className="card" aria-labelledby="running-title">
-              <div className="card-head"><h2 id="running-title">실행 중 작업</h2><Link href="/jobs?state=running" className="text-link">전체 보기<Icon name="chevron_right" size={13} /></Link></div>
+              <div className="card-head"><h2 id="running-title">실행 중</h2><Link href="/jobs?state=running" className="text-link">전체 보기<Icon name="chevron_right" size={13} /></Link></div>
               <div className="card-body flush">
-                {running.length === 0 ? <div className="empty-state compact"><strong>실행 중인 작업이 없습니다</strong></div> : (
+                {running.length === 0 ? <div className="empty-state compact"><strong>실행 중인 작업이 없습니다</strong><Link className="text-link" href="/jobs?state=done&phase=transcription">번역할 전사본 찾기<Icon name="chevron_right" size={13} /></Link></div> : (
                   <div className="job-list">
                     {running.map((job) => {
                       const pct = jobPercent(job);
@@ -317,6 +310,7 @@ export default function DashboardPage() {
               const interruptedJobs = data?.state_samples?.[interruptedState]
                 ?? active.filter((job) => job.state === interruptedState).slice(0, 3);
               const interruptedTotal = counts[interruptedState] ?? 0;
+              if (!interruptedTotal && !interruptedJobs.length) return null;
               return (
                 <section className="card attention-card" aria-labelledby={`${interruptedState}-title`} key={interruptedState}>
                   <div className="card-head">
@@ -359,7 +353,7 @@ export default function DashboardPage() {
             })}
 
             <section className="card" aria-labelledby="completed-title">
-              <div className="card-head"><div><h2 id="completed-title">최근 번역·검토 완료</h2><span className="sub" title={`최근 ${visibleCompleted.length}건 · 전체 ${completionCounts.subtitle}건`}>최근 {visibleCompleted.length}건 · 전체 {completionCounts.subtitle}건</span></div><Link href={`/jobs?state=done&${COMPLETED_PHASE_QUERY}`} className="text-link">전체 보기<Icon name="chevron_right" size={13} /></Link></div>
+              <div className="card-head"><div><h2 id="completed-title">최근 완료</h2><span className="sub" title={`최근 ${visibleCompleted.length}건 · 전체 ${completionCounts.subtitle}건`}>최근 {visibleCompleted.length}건 · 전체 {completionCounts.subtitle}건</span></div><Link href={`/jobs?state=done&${COMPLETED_PHASE_QUERY}`} className="text-link">전체 보기<Icon name="chevron_right" size={13} /></Link></div>
               <div className="card-body flush">
                 {completed.length === 0 ? <div className="empty-state compact"><strong>자막이 완료된 작업이 없습니다</strong></div> : (
                   <div className="job-list">
@@ -377,6 +371,7 @@ export default function DashboardPage() {
                           key={job.id}
                           aria-label={[
                             fileName(job.source_rel),
+                            jobStageLabel(job),
                             `전사 모델 ${model.backend}${model.revision ? ` ${model.revision}` : ""}`,
                             `번역 프롬프트 ${prompt.name} ${prompt.version}`,
                             `시작 ${clock(startedAt)}`,
@@ -387,6 +382,7 @@ export default function DashboardPage() {
                         >
                           <span className="job-state-line complete" />
                           <span className="t-name" title={job.source_rel}><b>{fileName(job.source_rel)}</b><span>{parentPath(job.source_rel)}</span></span>
+                          <span className="b line">{jobStageLabel(job)}</span>
                           <span className="completed-model"><small>전사 모델</small><strong>{model.backend}</strong>{model.revision ? <em title={model.revision}>{model.revision}</em> : null}</span>
                           <span className="completed-prompt"><small>번역 프롬프트</small><strong title={`${prompt.name} ${prompt.version}`}>{prompt.name} {prompt.version}</strong></span>
                           <span className="completed-timing">
@@ -420,7 +416,7 @@ export default function DashboardPage() {
                       <div className="gpu-name"><strong>{device.display_name ?? `GPU ${device.index ?? index}`}</strong>{gpu.stale ? <span>마지막 정상값 {epochTime(gpu.last_success_at)}</span> : null}</div>
                       <div className="metric-grid">
                         <div className="metric primary"><span>사용률</span><strong>{device.utilization_percent?.toFixed(0) ?? "—"}<small>%</small></strong></div>
-                        <div className="metric primary"><span>메모리</span><strong>{memory.percentLabel}<small>%</small></strong><span className="metric-detail">{memory.detail}</span><progress max={100} value={memory.percent ?? undefined} aria-label={`GPU 메모리 사용량 ${memory.detail}`} /></div>
+                        <button type="button" className="metric primary gpu-memory-action" aria-label={`GPU 메모리 사용량 ${memory.detail}. Ollama 모델 관리 열기`} aria-expanded={ollamaOpen} aria-controls="ollama-models" onClick={() => void toggleOllamaModels()}><span>VRAM 사용량 · Ollama 모델 관리</span><strong>{memory.percentLabel}<small>%</small></strong><span className="metric-detail">{memory.detail}</span><progress max={100} value={memory.percent ?? undefined} aria-label={`GPU 메모리 사용량 ${memory.detail}`} /></button>
                         <div className="metric"><span>온도</span><strong>{device.temperature_celsius?.toFixed(0) ?? "—"}<small>°C</small></strong></div>
                         <div className="metric"><span>전력</span><strong>{device.power_watts?.toFixed(0) ?? "—"}<small>W</small></strong></div>
                       </div>
@@ -434,6 +430,16 @@ export default function DashboardPage() {
                     <button type="button" className="btn sec sm" onClick={() => void refresh()}><Icon name="refresh" size={13} />다시 확인</button>
                   </div>
                 )}
+                {ollamaOpen ? (
+                  <div className="ollama-models" id="ollama-models" aria-live="polite">
+                    <div className="ollama-models-head"><strong>로드된 Ollama 모델</strong><button type="button" className="btn sec sm" disabled={ollamaBusy} onClick={() => void toggleOllamaModels()}>닫기</button></div>
+                    {ollamaBusy ? <span>모델 상태 확인 중…</span> : null}
+                    {ollamaError ? <span className="field-error" role="alert">{ollamaError}</span> : null}
+                    {ollamaMessage ? <span>{ollamaMessage}</span> : null}
+                    {!ollamaBusy && !ollamaError && ollamaModels.length === 0 ? <span>로드된 모델이 없습니다.</span> : null}
+                    {ollamaModels.map((model) => <div className="ollama-model" key={model}><span>{model}</span><button type="button" className="btn sec sm" disabled={ollamaBusy} onClick={() => void unloadOllamaModel(model)}>언로드</button></div>)}
+                  </div>
+                ) : null}
               </div>
             </section>
 
@@ -454,49 +460,8 @@ export default function DashboardPage() {
               </div>
             </section>
 
-            <section className="card" aria-labelledby="library-progress-title">
-              <div className="card-head">
-                <div><h2 id="library-progress-title">배우별 작업 스택</h2><span className="sub" title="처리 중이거나 남은 작업이 많은 순 · 최대 5명">처리 중이거나 남은 작업이 많은 순 · 최대 5명</span></div>
-                <Link href="/media" className="text-link">미디어 보기<Icon name="chevron_right" size={13} /></Link>
-              </div>
-              <div className="card-body flush">
-                {(libraryProgress.data?.items ?? []).length === 0 ? (
-                  <div className="empty-state compact">
-                    <strong>표시할 배우별 작업이 없습니다</strong>
-                  </div>
-                ) : (
-                  <div className="library-progress-list">
-                    {libraryProgress.data?.items.map((item) => (
-                      <Link className="library-progress-row" href={`/media?folder=${encodeURIComponent(item.path)}`} key={item.path}>
-                        <span className="av s36">
-                          {item.image_path ? (
-                            // eslint-disable-next-line @next/next/no-img-element
-                            <img src={api.actorImageUrl(item.image_path)} alt="" loading="lazy" />
-                          ) : <span aria-hidden>{item.name.slice(0, 1)}</span>}
-                        </span>
-                        <span className="library-progress-copy">
-                          <span><strong title={item.name}>{item.name}</strong><small>{item.done} / {item.total} 자막 완료</small></span>
-                          <span className="segbar" aria-label={`${item.name} 작업 진행 현황`}>
-                            {item.segments.map((segment) => (
-                              <i
-                                className={LIBRARY_SEGMENT_CLASS[segment.state]}
-                                key={segment.state}
-                                style={{ width: `${segment.percent}%` }}
-                                title={`${LIBRARY_SEGMENT_LABEL[segment.state]} ${segment.percent}%`}
-                              />
-                            ))}
-                          </span>
-                        </span>
-                        <Icon name="chevron_right" size={14} />
-                      </Link>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </section>
-
             <section className="card" aria-labelledby="queue-title">
-              <div className="card-head"><h2 id="queue-title">최근 대기 작업</h2><span className="sub" title={`${counts.waiting ?? 0}건`}>{counts.waiting ?? 0}건</span></div>
+              <div className="card-head"><h2 id="queue-title">대기열</h2><span className="sub" title={`${counts.waiting ?? 0}건`}>{counts.waiting ?? 0}건</span></div>
               <div className="card-body flush">
                 {waiting.length === 0 ? <div className="empty-state compact"><strong>대기 작업이 없습니다</strong></div> : (
                   <div className="queue-list">

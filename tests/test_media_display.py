@@ -134,6 +134,7 @@ class MediaDisplayTests(unittest.TestCase):
                 "filename": ["a.mkv", "b.mkv", "c.mkv"],
                 "created_desc": ["a.mkv", "b.mkv", "c.mkv"],
                 "modified_desc": ["c.mkv", "b.mkv", "a.mkv"],
+                "modified_asc": ["a.mkv", "b.mkv", "c.mkv"],
                 "nfo_title": ["c.mkv", "a.mkv", "b.mkv"],
                 "nfo_release_desc": ["a.mkv", "c.mkv", "b.mkv"],
             }

@@ -19,12 +19,20 @@ from stt_to_subtitle.orchestrator import (
 )
 from stt_to_subtitle.job_store import JobStore
 from stt_to_subtitle.files import sha256_file
+from stt_to_subtitle.ollama_vram_guard import (
+    BackendOllamaVRAMGuard,
+    OllamaVRAMBusy,
+    OllamaVRAMConflict,
+    OllamaVRAMGuardSettings,
+)
 from stt_to_subtitle.service_clients import (
     ExternalServiceError,
     RemoteTranscriptionFailed,
     TranslationDeferred,
     TranslationPaused,
 )
+
+VRAM_GUARD_TARGET_MODEL = "gemma:test"
 
 
 def configure_translation_models(
@@ -58,12 +66,12 @@ class SubtitleOrchestratorTests(unittest.TestCase):
             )
             try:
                 orchestrator.store.save_external_model_profile(
-                    provider="nvidia_build",
-                    base_url="https://integrate.api.nvidia.com/v1",
+                    provider="venice",
+                    base_url="https://api.venice.ai/api/v1",
                     credential="external-secret",
                     region="",
-                    selected_model="nvidia/author",
-                    models=["nvidia/author"],
+                    selected_model="venice-author",
+                    models=["venice-author"],
                     status="ready",
                 )
                 with patch(
@@ -78,13 +86,13 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                     draft = orchestrator.create_prompt_draft(
                         name="버라이어티",
                         domain_description="일본 토크쇼",
-                        provider="nvidia_build",
-                        model="nvidia/author",
+                        provider="venice",
+                        model="venice-author",
                     )
 
                 self.assertEqual(draft["translation_prompt"], "generated draft")
-                self.assertEqual(draft["provider"], "nvidia_build")
-                self.assertEqual(draft["model"], "nvidia/author")
+                self.assertEqual(draft["provider"], "venice")
+                self.assertEqual(draft["model"], "venice-author")
                 complete.assert_called_once()
             finally:
                 orchestrator.stop()
@@ -106,12 +114,12 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 category = orchestrator.store.get_prompt_category("variety")
                 assert category is not None
                 orchestrator.store.save_external_model_profile(
-                    provider="nvidia_build",
-                    base_url="https://integrate.api.nvidia.com/v1",
+                    provider="venice",
+                    base_url="https://api.venice.ai/api/v1",
                     credential="external-secret",
                     region="",
-                    selected_model="nvidia/author",
-                    models=["nvidia/author"],
+                    selected_model="venice-author",
+                    models=["venice-author"],
                     status="ready",
                 )
                 feedback = [
@@ -142,18 +150,18 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                     run = orchestrator.create_prompt_improvement(
                         category_id="variety",
                         stage="translation",
-                        provider="nvidia_build",
-                        model="nvidia/author",
+                        provider="venice",
+                        model="venice-author",
                     )
 
                 self.assertEqual(run, expected)
                 self.assertEqual(
                     create_run.call_args.kwargs["endpoint_contract"],
-                    "nvidia_build",
+                    "venice",
                 )
                 self.assertEqual(
                     create_run.call_args.kwargs["model_contract"],
-                    "nvidia/author",
+                    "venice-author",
                 )
                 submit.assert_called_once()
             finally:
@@ -174,40 +182,40 @@ class SubtitleOrchestratorTests(unittest.TestCase):
             )
             try:
                 orchestrator.store.save_external_model_profile(
-                    provider="nvidia_build",
-                    base_url="https://integrate.api.nvidia.com/v1",
+                    provider="venice",
+                    base_url="https://api.venice.ai/api/v1",
                     credential="external-secret",
                     region="",
-                    selected_model="nvidia/model",
-                    models=["nvidia/model", "nvidia/other"],
+                    selected_model="venice-model",
+                    models=["venice-model", "venice-other"],
                     status="ready",
                 )
 
                 updated = orchestrator.update_external_model_profile(
-                    "nvidia_build",
-                    base_url="https://integrate.api.nvidia.com/v1",
+                    "venice",
+                    base_url="https://api.venice.ai/api/v1",
                     credential=None,
                     clear_credential=False,
                     region="",
                 )
-                self.assertEqual(updated["selected_model"], "nvidia/model")
+                self.assertEqual(updated["selected_model"], "venice-model")
                 self.assertEqual(updated["status"], "unchecked")
 
                 with patch(
                     "stt_to_subtitle.orchestrator.list_external_models",
-                    return_value=["nvidia/model", "nvidia/other"],
+                    return_value=["venice-model", "venice-other"],
                 ):
                     checked = orchestrator.probe_external_model_profile(
-                        "nvidia_build"
+                        "venice"
                     )
-                self.assertEqual(checked["selected_model"], "nvidia/model")
+                self.assertEqual(checked["selected_model"], "venice-model")
                 self.assertTrue(checked["configured"])
 
                 with self.assertRaisesRegex(ValueError, "설정에 저장된"):
                     orchestrator.create_external_review_jobs(
                         [],
-                        provider="nvidia_build",
-                        model="nvidia/other",
+                        provider="venice",
+                        model="venice-other",
                     )
             finally:
                 orchestrator.stop()
@@ -493,6 +501,230 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 orchestrator.stop()
 
             self.assertEqual(calls, ["engage", "transcribe", "release"])
+
+    def test_guarded_transcription_dispatches_as_vram_waiting(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                job = orchestrator.store.create(
+                    job_id="hybrid-vram-waiting",
+                    source_rel="transcription.mkv",
+                    force_overwrite=False,
+                    options={"backend": "hybrid"},
+                    status="audio_ready",
+                )
+                guard = Mock()
+                guard.protects_backend.side_effect = (
+                    BackendOllamaVRAMGuard.protects_backend
+                )
+                orchestrator._ollama_vram_guard = guard
+                orchestrator._stt_executor.submit = Mock()
+
+                dispatched = orchestrator._dispatch_one(
+                    "audio_ready",
+                    "transcription_running",
+                    "transcription",
+                    orchestrator._stt_executor,
+                    orchestrator._transcribe,
+                    stt_runtime_id="builtin",
+                )
+                waiting = orchestrator.store.get(job.id)
+            finally:
+                orchestrator.stop()
+
+            self.assertTrue(dispatched)
+            self.assertEqual(waiting.status, "vram_waiting")
+            self.assertEqual(waiting.state, "waiting")
+            self.assertEqual(waiting.reason_code, "vram_busy")
+            orchestrator._stt_executor.submit.assert_called_once()
+
+    def test_guarded_transcription_starts_only_after_guard_acquisition(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            lease = Mock()
+            lease.violated = False
+            call_order: list[str] = []
+            guard = Mock()
+            guard.settings = OllamaVRAMGuardSettings(
+                base_url="http://ollama.test:11434",
+                target_model=VRAM_GUARD_TARGET_MODEL,
+                drain_timeout_seconds=1,
+            )
+            guard.protects_backend.side_effect = (
+                BackendOllamaVRAMGuard.protects_backend
+            )
+            guard.acquire.side_effect = lambda **_kwargs: (
+                call_order.append("guard") or lease
+            )
+            orchestrator._ollama_vram_guard = guard
+            operation = Mock(
+                side_effect=lambda _job: call_order.append("runtime")
+            )
+            try:
+                job = orchestrator.store.create(
+                    job_id="hybrid-vram-ready",
+                    source_rel="transcription.mkv",
+                    force_overwrite=False,
+                    options={"backend": "hybrid"},
+                    status="audio_ready",
+                )
+                lease_token = orchestrator.store.claim_for_dispatch(
+                    job.id,
+                    "audio_ready",
+                    "vram_waiting",
+                    lease_owner=orchestrator._worker_id,
+                    stt_runtime_id="builtin",
+                )
+                assert lease_token is not None
+
+                orchestrator._run_stage(
+                    job.id,
+                    "transcription",
+                    operation,
+                    lease_token,
+                )
+                running = orchestrator.store.get(job.id)
+            finally:
+                orchestrator.stop()
+
+            guard.acquire.assert_called_once()
+            operation.assert_called_once()
+            self.assertEqual(call_order, ["guard", "runtime"])
+            self.assertEqual(
+                operation.call_args.args[0].status,
+                "transcription_running",
+            )
+            self.assertEqual(running.status, "transcription_running")
+            self.assertIsNone(running.reason_code)
+            lease.close.assert_called_once_with()
+
+    def test_guard_timeout_blocks_before_runtime_request(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            guard = Mock()
+            guard.settings = OllamaVRAMGuardSettings(
+                base_url="http://ollama.test:11434",
+                target_model=VRAM_GUARD_TARGET_MODEL,
+                drain_timeout_seconds=1,
+            )
+            guard.protects_backend.side_effect = (
+                BackendOllamaVRAMGuard.protects_backend
+            )
+            guard.acquire.side_effect = OllamaVRAMBusy("Gemma unload timeout")
+            orchestrator._ollama_vram_guard = guard
+            operation = Mock()
+            try:
+                job = orchestrator.store.create(
+                    job_id="hybrid-vram-timeout",
+                    source_rel="transcription.mkv",
+                    force_overwrite=False,
+                    options={"backend": "hybrid"},
+                    status="audio_ready",
+                )
+                lease_token = orchestrator.store.claim_for_dispatch(
+                    job.id,
+                    "audio_ready",
+                    "vram_waiting",
+                    lease_owner=orchestrator._worker_id,
+                    stt_runtime_id="builtin",
+                )
+                assert lease_token is not None
+
+                orchestrator._run_stage(
+                    job.id,
+                    "transcription",
+                    operation,
+                    lease_token,
+                )
+                blocked = orchestrator.store.get(job.id)
+            finally:
+                orchestrator.stop()
+
+            operation.assert_not_called()
+            self.assertEqual(blocked.status, "blocked")
+            self.assertEqual(blocked.state, "blocked")
+            self.assertEqual(blocked.reason_code, "vram_busy")
+            self.assertEqual(blocked.blocked_stage, "transcription")
+
+    def test_guard_conflict_cancels_runtime_and_blocks_retry(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            runtime_client = Mock()
+            lease = Mock()
+            lease.violated = False
+            guard = Mock()
+            guard.settings = OllamaVRAMGuardSettings(
+                base_url="http://ollama.test:11434",
+                target_model=VRAM_GUARD_TARGET_MODEL,
+                drain_timeout_seconds=1,
+            )
+            guard.protects_backend.side_effect = (
+                BackendOllamaVRAMGuard.protects_backend
+            )
+            guard.acquire.return_value = lease
+            orchestrator._ollama_vram_guard = guard
+            orchestrator._stt_client_for_job = Mock(
+                return_value=runtime_client
+            )
+            try:
+                job = orchestrator.store.create(
+                    job_id="hybrid-vram-conflict",
+                    source_rel="transcription.mkv",
+                    force_overwrite=False,
+                    options={"backend": "hybrid"},
+                    status="audio_ready",
+                )
+                lease_token = orchestrator.store.claim_for_dispatch(
+                    job.id,
+                    "audio_ready",
+                    "vram_waiting",
+                    lease_owner=orchestrator._worker_id,
+                    stt_runtime_id="builtin",
+                )
+                assert lease_token is not None
+
+                def transcribe(active_job) -> None:  # noqa: ANN001
+                    orchestrator._require_stage_update(
+                        active_job,
+                        stt_job_id="remote-job",
+                    )
+                    lease.violated = True
+                    lease.raise_if_violated.side_effect = OllamaVRAMConflict(
+                        "Gemma returned"
+                    )
+                    callback = guard.acquire.call_args.kwargs["on_violation"]
+                    callback("Gemma returned")
+
+                orchestrator._run_stage(
+                    job.id,
+                    "transcription",
+                    transcribe,
+                    lease_token,
+                )
+                blocked = orchestrator.store.get(job.id)
+            finally:
+                orchestrator.stop()
+
+            runtime_client.cancel_job.assert_called_once_with("remote-job")
+            self.assertEqual(blocked.status, "blocked")
+            self.assertEqual(blocked.reason_code, "vram_busy")
+            self.assertIsNone(blocked.stt_job_id)
+            self.assertTrue(blocked.can_retry)
+            lease.close.assert_called_once_with()
 
     def test_translation_hard_breaker_defer_keeps_circuit_ready(self) -> None:
         with TemporaryDirectory() as directory:
@@ -967,6 +1199,81 @@ class SubtitleOrchestratorTests(unittest.TestCase):
             finally:
                 reloaded.stop()
 
+    def test_start_reprobes_builtin_instead_of_reusing_pool_error(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            store = JobStore(root / "state" / "jobs.sqlite3")
+            store.save_dependency_state(
+                "stt",
+                state="lost",
+                reason_code="stt_unavailable",
+                error="external runtime timeout",
+            )
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                self.assertEqual(orchestrator.stt_gate_state, "lost")
+                builtin = orchestrator._runtime_view("builtin")
+                self.assertEqual(builtin["status"], "unknown")
+                self.assertIsNone(builtin["message"])
+                orchestrator._runtime_probe_executor.submit = Mock()
+                orchestrator._scheduler.start = Mock()
+
+                orchestrator.start()
+
+                orchestrator._runtime_probe_executor.submit.assert_any_call(
+                    orchestrator.probe_runtime_endpoint,
+                    "builtin",
+                )
+            finally:
+                orchestrator.stop()
+
+    def test_start_reprobes_builtin_instead_of_reusing_ready_gate(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            store = JobStore(root / "state" / "jobs.sqlite3")
+            store.save_dependency_state("stt", state="ready")
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                self.assertEqual(orchestrator.stt_gate_state, "ready")
+                builtin = orchestrator._runtime_view("builtin")
+                self.assertEqual(builtin["status"], "unknown")
+                self.assertIsNone(builtin["backends"])
+                orchestrator._runtime_probe_executor.submit = Mock()
+                orchestrator._scheduler.start = Mock()
+
+                orchestrator.start()
+
+                orchestrator._runtime_probe_executor.submit.assert_any_call(
+                    orchestrator.probe_runtime_endpoint,
+                    "builtin",
+                )
+            finally:
+                orchestrator.stop()
+
+    def test_start_repairs_ready_runtime_without_capabilities(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                orchestrator._runtime_health["builtin"]["status"] = "ready"
+                orchestrator._runtime_probe_executor.submit = Mock()
+                orchestrator._scheduler.start = Mock()
+
+                orchestrator.start()
+
+                orchestrator._runtime_probe_executor.submit.assert_any_call(
+                    orchestrator.probe_runtime_endpoint,
+                    "builtin",
+                )
+            finally:
+                orchestrator.stop()
+
     def test_migrates_legacy_all_in_one_runtime_service_url(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1009,6 +1316,11 @@ class SubtitleOrchestratorTests(unittest.TestCase):
             media_root.mkdir()
             orchestrator = self.make_orchestrator(root, media_root)
             try:
+                orchestrator._set_runtime_health(
+                    "builtin",
+                    "ready",
+                    readiness={"status": "ready", "queue": {}},
+                )
                 endpoint = orchestrator.store.create_runtime_endpoint(
                     name="GPU Runtime 02",
                     base_url="http://runtime-02.test:8100",
@@ -1115,6 +1427,73 @@ class SubtitleOrchestratorTests(unittest.TestCase):
             finally:
                 orchestrator.stop()
 
+    def test_dispatches_legacy_job_without_backend_to_hybrid_runtime(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                orchestrator._set_runtime_health(
+                    "builtin",
+                    "ready",
+                    readiness={
+                        "status": "ready",
+                        "backends": {"hybrid": {"status": "ready"}},
+                    },
+                )
+                job = orchestrator.store.create(
+                    job_id="legacy-default-backend",
+                    source_rel="legacy.mkv",
+                    force_overwrite=False,
+                    options={},
+                    status="audio_ready",
+                )
+                orchestrator._stt_executor.submit = Mock()
+
+                self.assertEqual(orchestrator._dispatch_transcriptions(), 1)
+                self.assertEqual(
+                    orchestrator.store.get(job.id).stt_runtime_id,
+                    "builtin",
+                )
+            finally:
+                orchestrator.stop()
+
+    def test_explicit_backend_waits_for_unprobed_runtime_capabilities(
+        self,
+    ) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                orchestrator.store.create(
+                    job_id="capability-pending",
+                    source_rel="movie.mkv",
+                    force_overwrite=False,
+                    options={"backend": "whisperjav"},
+                    status="audio_ready",
+                )
+                orchestrator._stt_executor.submit = Mock()
+                orchestrator._runtime_probe_executor.submit = Mock()
+
+                self.assertEqual(orchestrator._dispatch_transcriptions(), 0)
+
+                orchestrator._stt_executor.submit.assert_not_called()
+                self.assertEqual(
+                    orchestrator._runtime_view("builtin")["status"],
+                    "checking",
+                )
+                orchestrator._runtime_probe_executor.submit.assert_called_once_with(
+                    orchestrator.probe_runtime_endpoint,
+                    "builtin",
+                )
+            finally:
+                orchestrator.stop()
+
     def test_requeues_external_runtime_disconnect_to_available_runtime(
         self,
     ) -> None:
@@ -1124,6 +1503,11 @@ class SubtitleOrchestratorTests(unittest.TestCase):
             media_root.mkdir()
             orchestrator = self.make_orchestrator(root, media_root)
             try:
+                orchestrator._set_runtime_health(
+                    "builtin",
+                    "ready",
+                    readiness={"status": "ready", "queue": {}},
+                )
                 endpoint = orchestrator.store.create_runtime_endpoint(
                     name="GPU Runtime 02",
                     base_url="http://runtime-02.test:8100",
@@ -2046,7 +2430,7 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 ["completed", "completed"],
             )
 
-    def test_independent_phases_hold_draft_publish_review_and_hold_external(
+    def test_independent_phases_publish_draft_back_it_up_and_hold_external(
         self,
     ) -> None:
         with TemporaryDirectory() as directory:
@@ -2153,23 +2537,12 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 draft_generation = (
                     orchestrator.store.list_subtitle_generations(draft.id)[-1]
                 )
-                self.assertFalse(draft_generation["is_published"])
-                self.assertIsNone(
-                    orchestrator.store.published_subtitle_generation(draft.id)
-                )
-                self.assertEqual(
-                    media_srt.read_text(encoding="utf-8"),
-                    "existing srt",
-                )
-                self.assertEqual(
-                    media_ass.read_text(encoding="utf-8"),
-                    "existing ass",
-                )
-
-                orchestrator.publish_subtitle_generation(
-                    draft.id,
-                    str(draft_generation["id"]),
-                )
+                self.assertTrue(draft_generation["is_published"])
+                draft_bytes = (media_srt.read_bytes(), media_ass.read_bytes())
+                backup_srt = media_root / "movie.ko.draft.srt"
+                backup_ass = media_root / "movie.ko.draft.ass"
+                self.assertFalse(backup_srt.exists())
+                self.assertFalse(backup_ass.exists())
                 draft_publication = (
                     orchestrator.store.published_subtitle_generation(draft.id)
                 )
@@ -2206,8 +2579,26 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 orchestrator.store.update(review.id, status="translation_running")
                 orchestrator._translate(orchestrator.store.get(review.id))
                 orchestrator.store.update(review.id, status="rendering")
+                # The second backup cannot be installed. Neither live file
+                # should change, and the first backup must be rolled back.
+                backup_ass.mkdir()
+                with self.assertRaises(OSError):
+                    orchestrator._render(orchestrator.store.get(review.id))
+                self.assertFalse(backup_srt.exists())
+                self.assertEqual((media_srt.read_bytes(), media_ass.read_bytes()), draft_bytes)
+                self.assertEqual(
+                    orchestrator.store.published_subtitle_generation(review.id)["id"],
+                    draft_generation["id"],
+                )
+                backup_ass.rmdir()
                 orchestrator._render(orchestrator.store.get(review.id))
                 review = orchestrator.store.get(review.id)
+                self.assertEqual((backup_srt.read_bytes(), backup_ass.read_bytes()), draft_bytes)
+                previous = orchestrator.store.get(draft.id)
+                self.assertEqual(
+                    (Path(previous.srt_path).read_bytes(), Path(previous.ass_path).read_bytes()),
+                    draft_bytes,
+                )
                 review_publication = (
                     orchestrator.store.published_subtitle_generation(review.id)
                 )
@@ -2215,24 +2606,25 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 self.assertNotEqual(
                     review_publication["id"], draft_publication["id"]
                 )
-                self.assertIn(
-                    "2차 번역",
-                    media_srt.read_text(encoding="utf-8"),
-                )
+                self.assertIn("2차 번역", media_srt.read_text(encoding="utf-8"))
+                self.assertIn("2차 번역", media_ass.read_text(encoding="utf-8"))
+                backup_ass.unlink()
+                orchestrator.publish_subtitle_generation(review.id, review_publication["id"])
+                self.assertEqual((backup_srt.read_bytes(), backup_ass.read_bytes()), draft_bytes)
 
                 orchestrator.store.save_external_model_profile(
-                    provider="nvidia_build",
-                    base_url="https://integrate.api.nvidia.com/v1",
+                    provider="venice",
+                    base_url="https://api.venice.ai/api/v1",
                     credential="external-secret",
                     region="",
-                    selected_model="nvidia/model",
-                    models=["nvidia/model"],
+                    selected_model="venice-model",
+                    models=["venice-model"],
                     status="ready",
                 )
                 external = orchestrator.create_external_review_jobs(
                     [review.id],
-                    provider="nvidia_build",
-                    model="nvidia/model",
+                    provider="venice",
+                    model="venice-model",
                 )[0]
                 self.assertEqual(
                     external.options[
@@ -2250,15 +2642,15 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 ):
                     orchestrator.create_external_review_jobs(
                         [review.id],
-                        provider="nvidia_build",
-                        model="nvidia/model",
+                        provider="venice",
+                        model="venice-model",
                     )
                 external_client = Mock()
                 external_client.translate.return_value = [
                     {"id": "segment-000001", "text": "외부 교정 번역"}
                 ]
                 with patch(
-                    "stt_to_subtitle.orchestrator.external_review_client",
+                    "stt_to_subtitle.orchestrator.external_translation_client",
                     return_value=external_client,
                 ):
                     orchestrator.store.update(
@@ -2308,6 +2700,101 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                         str(external_generation["id"])
                     )["is_published"]
                 )
+            finally:
+                orchestrator.stop()
+
+    def test_external_review_replaces_subtitles_only_when_selected(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            (media_root / "movie.mkv").write_bytes(b"media")
+            media_srt = media_root / "movie.ko.srt"
+            media_ass = media_root / "movie.ko.ass"
+            media_srt.write_text("2차 자막", encoding="utf-8")
+            media_ass.write_text("2차 스타일", encoding="utf-8")
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                for replace_subtitles in (False, True):
+                    job = orchestrator.store.create(
+                        job_id=f"external-{replace_subtitles}",
+                        source_rel="movie.mkv",
+                        force_overwrite=True,
+                        options={
+                            "replace_subtitles_after_review": replace_subtitles
+                        },
+                        operation="external_review",
+                    )
+                    artifact_dir = orchestrator.settings.jobs_dir / job.id
+                    artifact_dir.mkdir(parents=True, exist_ok=True)
+                    transcript_path = artifact_dir / "transcript.json"
+                    translation_path = artifact_dir / "translation.json"
+                    transcript_path.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": 1,
+                                "job_id": job.id,
+                                "segments": [
+                                    {
+                                        "id": "segment-1",
+                                        "start": 0,
+                                        "end": 1,
+                                        "speaker": "SPEAKER_00",
+                                        "text": "こんにちは",
+                                    }
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    translation_path.write_text(
+                        json.dumps(
+                            {
+                                "schema_version": 1,
+                                "job_id": job.id,
+                                "translations": [
+                                    {"id": "segment-1", "text": "외부 검수 자막"}
+                                ],
+                            },
+                            ensure_ascii=False,
+                        ),
+                        encoding="utf-8",
+                    )
+                    orchestrator.store.update(
+                        job.id,
+                        status="rendering",
+                        transcript_path=str(transcript_path),
+                        translation_path=str(translation_path),
+                    )
+
+                    orchestrator._render(orchestrator.store.get(job.id))
+
+                    self.assertEqual(
+                        orchestrator.store.get(job.id).status, "completed"
+                    )
+                    generation = orchestrator.store.list_subtitle_generations(
+                        job.id
+                    )[-1]
+                    self.assertEqual(
+                        generation["is_published"], replace_subtitles
+                    )
+                    if replace_subtitles:
+                        self.assertIn(
+                            "외부 검수 자막",
+                            media_srt.read_text(encoding="utf-8"),
+                        )
+                        self.assertNotEqual(
+                            media_ass.read_text(encoding="utf-8"),
+                            "2차 스타일",
+                        )
+                    else:
+                        self.assertEqual(
+                            media_srt.read_text(encoding="utf-8"), "2차 자막"
+                        )
+                        self.assertEqual(
+                            media_ass.read_text(encoding="utf-8"), "2차 스타일"
+                        )
             finally:
                 orchestrator.stop()
 
@@ -3491,6 +3978,7 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                     ],
                 )
                 orchestrator._scheduler.start = Mock()
+                orchestrator._runtime_probe_executor.submit = Mock()
 
                 orchestrator.start()
 
@@ -3913,6 +4401,47 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 {"season/audio-complete.mkv", "season/pending.mkv"},
             )
             self.assertEqual(skipped, 2)
+
+    def test_completed_transcription_points_to_existing_job_detail(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            (media_root / "movie.mkv").write_bytes(b"media")
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                job = orchestrator.store.create(
+                    job_id="completed-transcription",
+                    source_rel="movie.mkv",
+                    force_overwrite=False,
+                    options={},
+                    operation="transcribe",
+                )
+                orchestrator.store.update(
+                    job.id,
+                    status="transcription_completed",
+                )
+
+                self.assertEqual(
+                    orchestrator.job_source_registration_blocker(
+                        "movie.mkv",
+                        force_overwrite=False,
+                        operation="transcribe",
+                    ),
+                    "completed",
+                )
+                with self.assertRaisesRegex(
+                    ValueError,
+                    "전사가 이미 완료.*전사 완료.*작업 상세",
+                ):
+                    orchestrator.expand_job_sources(
+                        ["movie.mkv"],
+                        [],
+                        force_overwrite=False,
+                        operation="transcribe",
+                    )
+            finally:
+                orchestrator.stop()
 
     def test_comparison_selection_is_not_supported(self) -> None:
         with TemporaryDirectory() as directory:
@@ -5110,6 +5639,7 @@ class SubtitleOrchestratorTests(unittest.TestCase):
     def test_recovers_subtitle_publication_at_each_file_cutpoint(self) -> None:
         for cutpoint in (
             "generation_recorded",
+            "draft_recorded",
             "srt_replaced",
             "pair_replaced",
             "manifest_written",
@@ -5124,6 +5654,7 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                 try:
                     job = orchestrator.store.create(
                         job_id=f"render-{cutpoint}",
+                        operation="draft_translate" if cutpoint == "draft_recorded" else "full",
                         source_rel="movie.mkv",
                         force_overwrite=True,
                         options={},
@@ -5204,7 +5735,10 @@ class SubtitleOrchestratorTests(unittest.TestCase):
                         generation_id,
                     )
                     self.assertEqual(recovered_job.status, "completed")
-                    self.assertEqual(recovered_job.phase, "complete")
+                    self.assertEqual(
+                        recovered_job.phase,
+                        "draft_translation" if cutpoint == "draft_recorded" else "complete",
+                    )
                     self.assertEqual(recovered_job.state, "done")
                     self.assertIsNone(recovered_job.lease_owner)
                 finally:
@@ -5725,6 +6259,119 @@ class SchedulerDispatchTests(unittest.TestCase):
                 self.assertEqual(
                     orchestrator.store.get(waiting.id).status,
                     "transcribed",
+                )
+            finally:
+                orchestrator.stop()
+
+    def test_new_draft_server_dispatches_waiting_job_alongside_active_job(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                running = orchestrator.store.create(
+                    job_id="running-draft", source_rel="running.mkv",
+                    force_overwrite=False, options={}, operation="draft_translate",
+                )
+                waiting = orchestrator.store.create(
+                    job_id="waiting-draft", source_rel="waiting.mkv",
+                    force_overwrite=False, options={}, operation="draft_translate",
+                )
+                orchestrator.store.update(running.id, status="translation_running")
+                orchestrator.store.update(waiting.id, status="transcribed")
+                draft_store = orchestrator._translation_routing.stores["draft"]
+                draft_store.create(
+                    name="추가 번역 서버", base_url="http://lm-2.test/v1",
+                    token="", enabled=True, capacity=1,
+                    resource_group_id="gpu-2", selected_model="second-model",
+                    models=("second-model",),
+                )
+
+                dispatched = orchestrator._dispatch_translations()
+
+                self.assertEqual(dispatched, 1)
+                self.assertEqual(orchestrator.store.get(waiting.id).status, "translation_running")
+                self.assertEqual(
+                    orchestrator._translation_executor.submitted,
+                    [("translation", waiting.id)],
+                )
+            finally:
+                orchestrator.stop()
+
+    def test_translation_scales_jobs_without_splitting_one_job_workers(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            orchestrator = self.make_orchestrator(root, media_root)
+            try:
+                draft_store = orchestrator._translation_routing.stores["draft"]
+                builtin = draft_store.get("builtin")
+                assert builtin is not None
+                draft_store.update(
+                    builtin.id,
+                    name=builtin.name,
+                    base_url=builtin.base_url,
+                    token=builtin.token,
+                    enabled=True,
+                    capacity=1,
+                    workers_per_job=3,
+                )
+                orchestrator._refresh_resource_group_limits()
+                self.assertEqual(
+                    orchestrator._resource_groups.capacity(
+                        builtin.resource_group_id
+                    ),
+                    3,
+                )
+                jobs = [
+                    orchestrator.store.create(
+                        job_id=f"draft-{index}",
+                        source_rel=f"movie-{index}.mkv",
+                        force_overwrite=False,
+                        options={},
+                        operation="draft_translate",
+                    )
+                    for index in range(2)
+                ]
+                for job in jobs:
+                    orchestrator.store.update(job.id, status="transcribed")
+
+                self.assertEqual(orchestrator._dispatch_translations(), 1)
+                self.assertEqual(
+                    orchestrator._translation_assignment(jobs[0].id),
+                    ("draft", "builtin", 3),
+                )
+                self.assertEqual(orchestrator._dispatch_translations(), 0)
+                self.assertEqual(
+                    orchestrator.store.get(jobs[1].id).status, "transcribed"
+                )
+
+                added = draft_store.create(
+                    name="second",
+                    base_url="http://second.test/v1",
+                    token="",
+                    enabled=True,
+                    capacity=1,
+                    workers_per_job=2,
+                    resource_group_id="gpu-second",
+                    selected_model="second-model",
+                    models=("second-model",),
+                )
+                self.assertEqual(orchestrator._dispatch_translations(), 1)
+                self.assertEqual(
+                    orchestrator._translation_assignment(jobs[1].id),
+                    ("draft", added.id, 2),
+                )
+
+                draft_store.set_routing(
+                    added.id, enabled=False, batch_preferred=False
+                )
+                self.assertFalse(
+                    orchestrator._translation_assignment_is_current(
+                        jobs[1].id, "live"
+                    )
                 )
             finally:
                 orchestrator.stop()

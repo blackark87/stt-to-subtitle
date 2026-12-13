@@ -23,8 +23,11 @@ export function ThemeToggle() {
   };
 
   return (
-    <button type="button" className="btn sec sm theme-toggle" onClick={toggle}>
-      화면 테마 전환
+    <button type="button" className="theme-toggle" onClick={toggle} aria-label="화면 테마 전환" title="화면 테마 전환">
+      <svg width="17" height="17" viewBox="0 0 20 20" aria-hidden>
+        <circle cx="10" cy="10" r="8" stroke="currentColor" strokeWidth="1.6" fill="none" />
+        <path d="M10 2a8 8 0 0 1 0 16z" fill="currentColor" />
+      </svg>
     </button>
   );
 }

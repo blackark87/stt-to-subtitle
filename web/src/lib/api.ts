@@ -6,6 +6,7 @@ export interface PipelineJob {
   status: string;
   operation: string;
   phase: string;
+  display_phase: string;
   state: string;
   reason_code: string | null;
   attempt: number;
@@ -63,14 +64,36 @@ export interface TranscriberEndpoint {
   checked_at: number | null;
   running_jobs: number;
   available_slots: number;
+  backends: Record<string, { status: string; message?: string | null }> | null;
 }
 
 export type TranslationStage = "draft" | "review";
 export type TranslationMode = "draft_only" | "review_existing" | "draft_and_review";
 
-export type ExternalModelProvider = "openrouter" | "bedrock" | "nvidia_build";
+export type ExternalModelProvider = "openrouter" | "venice";
+
+export interface ExternalModelSelection {
+  provider: ExternalModelProvider;
+  model: string;
+  upstream_provider?: string;
+}
+
+export interface OpenRouterEndpoint {
+  tag: string;
+  name: string;
+  zdr: boolean | null;
+  safety_retention: boolean;
+}
+
+export interface OpenRouterRouting {
+  model: string;
+  upstream_provider: string | null;
+  zdr: boolean;
+}
 
 export interface ExternalModelProfile {
+  upstream_provider?: string | null;
+  zdr?: boolean;
   provider: ExternalModelProvider;
   base_url: string;
   credential_configured: boolean;
@@ -84,6 +107,48 @@ export interface ExternalModelProfile {
   configured: boolean;
 }
 
+export interface TranscriptReviewProposal {
+  id: string;
+  kind: "join" | "text" | "speaker" | "timing";
+  source_ids: string[];
+  source_text: string;
+  source_speakers: string[];
+  suggested_text: string;
+  suggested_speaker: string;
+  reason: string;
+  needs_audio: boolean;
+  start: number;
+  end: number;
+  audio_job_id?: string;
+}
+
+export interface TranscriptReview {
+  id: string;
+  job_id: string;
+  provider: ExternalModelProvider;
+  model: string;
+  upstream_provider: string | null;
+  status: "queued" | "running" | "waiting_audio" | "completed" | "failed";
+  total_batches: number;
+  completed_batches: number;
+  candidate_segments: number;
+  proposals: TranscriptReviewProposal[];
+  applied_ids: string[];
+  audio_jobs: { job_id: string; proposal_id: string; status: string; error: string | null }[];
+  stale: boolean;
+  auto_apply_safe: boolean;
+  automatic: boolean;
+  error: string | null;
+  updated_at: number;
+}
+
+export interface TranscriptReviewSettings {
+  enabled: boolean;
+  provider: ExternalModelProvider;
+  model: string;
+  upstream_provider: string | null;
+}
+
 export interface TranslationServer {
   id: string;
   stage: TranslationStage;
@@ -92,6 +157,7 @@ export interface TranslationServer {
   token_configured: boolean;
   enabled: boolean;
   capacity: number;
+  workers_per_job: number;
   resource_group_id: string;
   thinking_enabled: boolean;
   builtin: boolean;
@@ -138,6 +204,10 @@ export interface GpuSnapshot {
   stale: boolean;
 }
 
+export interface OllamaModels {
+  models: string[];
+}
+
 export interface DependencyState {
   state?: string;
   reason_code?: string | null;
@@ -174,9 +244,8 @@ export interface MediaFolder {
   has_subtitle?: boolean;
 }
 
-export interface MediaFile {
+interface MediaMetadata {
   path: string;
-  paths?: string[];
   name: string;
   display_path?: string;
   display_paths?: string[];
@@ -191,6 +260,12 @@ export interface MediaFile {
   has_external_subtitle: boolean;
   external_subtitle_formats: string[];
   latest_subtitle_job_id: string | null;
+  latest_transcription_job_id: string | null;
+  latest_transcription_job_status: string | null;
+  latest_transcription_job_state: string | null;
+  has_completed_transcription: boolean;
+  can_start_transcription: boolean;
+  transcription_registration_blocker: "completed" | "existing_job" | "output_exists" | null;
   has_nfo: boolean;
   title: string;
   nfo_title: string | null;
@@ -198,6 +273,23 @@ export interface MediaFile {
   poster_path: string | null;
   actors: string[];
 }
+
+export interface MediaPart extends MediaMetadata {
+  parts?: never;
+  localized_subtitle_formats: string[];
+  translation_stages: { job_id: string; phase: string; state: string }[];
+  publication_status: "none" | "missing" | "published";
+  publication_job_id: string | null;
+  unpublished_job_id: string | null;
+  missing_subtitle_formats: string[];
+}
+
+export type MediaFile = MediaPart | (MediaMetadata & {
+  paths: string[];
+  parts: MediaPart[];
+  publication_status: MediaPart["publication_status"] | "partial";
+  missing_subtitle_formats: string[];
+});
 
 export interface MediaListing {
   current_folder: string;
@@ -226,6 +318,7 @@ export interface SettingsPayload {
   translation_groups: TranslationGroup[];
   translation_groups_error: string | null;
   external_models: ExternalModelProfile[];
+  transcript_review: TranscriptReviewSettings;
   path_display_rules: PathDisplayRule[];
   prompt_categories: PromptCategory[];
   prompt_authoring: PromptAuthoringSettings;
@@ -249,6 +342,7 @@ export interface PromptCategory {
   prompt_revision_id: string;
   prompt_revision_number: number;
   archived?: boolean;
+  revisions?: { id: string; revision_number: number }[];
 }
 
 export interface PromptAuthoringSettings {
@@ -417,7 +511,7 @@ export interface MediaDurationMetricGroup {
 
 export interface TranslationPassMetric {
   media_duration_bucket_minutes: number;
-  pass: "draft" | "review";
+  pass: "draft" | "review" | "external_review";
   outcome: string;
   sample_count: number;
   active_total_seconds: number;
@@ -483,6 +577,30 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 const json = (body: unknown): RequestInit => ({ body: JSON.stringify(body) });
 
 export const api = {
+  updateTranscriptReviewSettings: (settings: TranscriptReviewSettings) => request<TranscriptReviewSettings>(
+    "/settings/transcript-review", { method: "PUT", ...json(settings) },
+  ),
+  transcriptReview: (jobId: string) => request<{ review: TranscriptReview | null }>(
+    `/jobs/${encodeURIComponent(jobId)}/transcript-reviews/latest`,
+  ),
+  createTranscriptReview: (jobId: string, selection: {
+    provider: ExternalModelProvider; model: string;
+    upstream_provider?: string; auto_apply_safe: boolean;
+  }) => request<TranscriptReview>(`/jobs/${encodeURIComponent(jobId)}/transcript-reviews`, {
+    method: "POST", ...json(selection),
+  }),
+  resumeTranscriptReview: (jobId: string, reviewId: string) => request<TranscriptReview>(
+    `/jobs/${encodeURIComponent(jobId)}/transcript-reviews/${encodeURIComponent(reviewId)}/resume`,
+    { method: "POST" },
+  ),
+  applyTranscriptReview: (jobId: string, reviewId: string, proposalIds: string[], audioConfirmed: boolean) => request<TranscriptReview>(
+    `/jobs/${encodeURIComponent(jobId)}/transcript-reviews/${encodeURIComponent(reviewId)}/apply`,
+    { method: "POST", ...json({ proposal_ids: proposalIds, audio_confirmed: audioConfirmed }) },
+  ),
+  queueTranscriptReviewAudio: (jobId: string, reviewId: string, proposalId: string) => request<TranscriptReview>(
+    `/jobs/${encodeURIComponent(jobId)}/transcript-reviews/${encodeURIComponent(reviewId)}/audio`,
+    { method: "POST", ...json({ proposal_id: proposalId }) },
+  ),
   dashboard: () => request<DashboardPayload>("/dashboard"),
 
   mediaDurationMetrics: (windowDays = 30) =>
@@ -495,6 +613,7 @@ export const api = {
     offset?: number;
     state?: readonly string[];
     phase?: readonly string[];
+    completedPhase?: readonly string[];
     operation?: readonly string[];
     reasonCode?: readonly string[];
   } = {}) => {
@@ -503,6 +622,7 @@ export const api = {
     if (params.offset != null) query.set("offset", String(params.offset));
     for (const value of params.state ?? []) query.append("state", value);
     for (const value of params.phase ?? []) query.append("phase", value);
+    for (const value of params.completedPhase ?? []) query.append("completed_phase", value);
     for (const value of params.operation ?? []) query.append("operation", value);
     for (const value of params.reasonCode ?? []) query.append("reason_code", value);
     const suffix = query.toString();
@@ -522,6 +642,7 @@ export const api = {
     jobIds: string[],
     promptCategoryId: string,
     translationMode: TranslationMode,
+    externalModel?: ExternalModelSelection,
   ) =>
     request<unknown>("/jobs/actions/translate", {
       method: "POST",
@@ -529,28 +650,48 @@ export const api = {
         job_ids: jobIds,
         prompt_category_id: promptCategoryId,
         translation_mode: translationMode,
+        ...externalModel,
       }),
     }),
-  draftTranslateJobs: (jobIds: string[], promptCategoryId: string) =>
+  draftTranslateJobs: (
+    jobIds: string[],
+    promptCategoryId: string,
+    externalModel?: ExternalModelSelection,
+  ) =>
     request<unknown>("/jobs/actions/draft-translate", {
       method: "POST",
-      ...json({ job_ids: jobIds, prompt_category_id: promptCategoryId, translation_mode: "draft_only" }),
+      ...json({ job_ids: jobIds, prompt_category_id: promptCategoryId, translation_mode: "draft_only", ...externalModel }),
     }),
-  reviewTranslateJobs: (jobIds: string[], promptCategoryId: string) =>
+  reviewTranslateJobs: (
+    jobIds: string[],
+    promptCategoryId: string,
+    externalModel?: ExternalModelSelection,
+  ) =>
     request<unknown>("/jobs/actions/review-translate", {
       method: "POST",
-      ...json({ job_ids: jobIds, prompt_category_id: promptCategoryId, translation_mode: "review_existing" }),
+      ...json({ job_ids: jobIds, prompt_category_id: promptCategoryId, translation_mode: "review_existing", ...externalModel }),
     }),
   externalReviewJobs: (
     jobIds: string[],
     provider: ExternalModelProvider,
     model: string,
+    replaceSubtitles: boolean,
   ) => request<unknown>("/jobs/actions/external-review", {
     method: "POST",
-    ...json({ job_ids: jobIds, provider, model }),
+    ...json({ job_ids: jobIds, provider, model, replace_subtitles: replaceSubtitles }),
   }),
   retryJob: (jobId: string) =>
     request<unknown>(`/jobs/${encodeURIComponent(jobId)}/retry`, { method: "POST" }),
+  reconfigureTranslation: (jobId: string, body:
+    | ExternalModelSelection
+    | ({ prompt_selection: string | null; restart_with_current_route: true } & (
+        | ExternalModelSelection
+        | { use_translation_server?: boolean }
+      ))
+  ) => request<PipelineJob>(
+    `/jobs/${encodeURIComponent(jobId)}/reconfigure-translation`,
+    { method: "POST", ...json(body) },
+  ),
   stopJob: (jobId: string) =>
     request<unknown>(`/jobs/${encodeURIComponent(jobId)}/stop`, { method: "POST" }),
   pauseTranslation: (jobId: string) =>
@@ -613,7 +754,7 @@ export const api = {
     force_overwrite?: boolean;
     is_test?: boolean;
     options?: Record<string, unknown>;
-  }) => request<unknown>("/jobs", { method: "POST", ...json(body) }),
+  }) => request<{ created: number; skipped: number }>("/jobs", { method: "POST", ...json(body) }),
 
   settings: () => request<SettingsPayload>("/settings"),
   libraryProgress: () =>
@@ -625,10 +766,8 @@ export const api = {
   updateExternalModel: (
     provider: ExternalModelProvider,
     body: {
-      base_url: string;
       credential?: string | null;
       clear_credential?: boolean;
-      region: string;
     },
   ) => request<ExternalModelProfile>(
     `/settings/external-models/${provider}`,
@@ -639,6 +778,14 @@ export const api = {
       `/settings/external-models/${provider}/probe`,
       { method: "POST" },
     ),
+  openRouterProviders: (model: string) =>
+    request<{ model: string; items: OpenRouterEndpoint[] }>(
+      `/settings/external-models/openrouter/providers?model=${encodeURIComponent(model)}`,
+    ),
+  saveOpenRouterRouting: (body: OpenRouterRouting) =>
+    request<ExternalModelProfile>("/settings/external-models/openrouter/routing", {
+      method: "PUT", ...json(body),
+    }),
   selectExternalModel: (
     provider: ExternalModelProvider,
     model: string,
@@ -660,6 +807,7 @@ export const api = {
     token: string;
     enabled: boolean;
     capacity: number;
+    workers_per_job: number;
     resource_group_id: string;
     thinking_enabled: boolean;
   }) => request<TranslationServer>(`/translation-groups/${stage}/servers`, {
@@ -676,6 +824,7 @@ export const api = {
       clear_token?: boolean;
       enabled: boolean;
       capacity: number;
+      workers_per_job: number;
       resource_group_id: string;
       thinking_enabled: boolean;
     },
@@ -792,6 +941,11 @@ export const api = {
   actorImageUrl: (actorPath: string) =>
     `/api/v1/media/actors/${actorPath.split("/").map(encodeURIComponent).join("/")}`,
   subtitlesUrl: (id: string) => `/api/v1/jobs/${encodeURIComponent(id)}/subtitles.vtt`,
+  loadedOllamaModels: () => request<OllamaModels>("/operations/ollama/models"),
+  unloadOllamaModel: (model: string) => request<OllamaModels & { unloaded: boolean }>(
+    "/operations/ollama/models/unload",
+    { method: "POST", ...json({ model }) },
+  ),
 
   transcribers: () => request<ListPayload<TranscriberEndpoint>>("/transcribers"),
   createTranscriber: (body: {

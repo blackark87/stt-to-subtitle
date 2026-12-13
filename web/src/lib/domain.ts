@@ -49,13 +49,6 @@ export const JOB_OPERATIONS = [
 ] as const;
 export type JobOperation = (typeof JOB_OPERATIONS)[number];
 
-export const PUBLIC_JOB_OPERATIONS: readonly JobOperation[] = [
-  "transcribe",
-  "draft_translate",
-  "review_translate",
-  "external_review",
-];
-
 export const JOB_REASONS = [
   "user_stop",
   "lm_unavailable",
@@ -69,6 +62,7 @@ export const JOB_REASONS = [
   "invalid_input",
   "auth_required",
   "resource_exhausted",
+  "vram_busy",
   "transcription_processing_error",
   "internal_error",
 ] as const;
@@ -161,6 +155,7 @@ export const REASON_LABEL: Record<JobReason, string> = {
   invalid_input: "입력 오류",
   auth_required: "인증 필요",
   resource_exhausted: "자원 부족",
+  vram_busy: "보호 대상 모델 사용 종료 대기",
   transcription_processing_error: "전사 처리 오류",
   internal_error: "내부 오류",
 };

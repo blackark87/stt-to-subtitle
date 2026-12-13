@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from stt_to_subtitle.backend_config import BackendSettings
 
@@ -18,6 +19,269 @@ BACKEND_TESTS_AVAILABLE = all(
     "backend test dependencies are not installed",
 )
 class BackendAPIBoundaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Route fixtures must not start workers that consume jobs or outlive the DB.
+        self.enterContext(patch("stt_to_subtitle.orchestrator.SubtitleOrchestrator.start"))
+        self.enterContext(patch(
+            "stt_to_subtitle.service_clients.STTAPIClient.check_readiness",
+            return_value={"status": "ready", "backends": {"hybrid": {"status": "ready"}}},
+        ))
+
+    def test_venice_key_probe_selection_and_clear_never_return_the_key(self) -> None:
+        from fastapi.testclient import TestClient
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = BackendSettings(state_dir=root / "state", media_root=root, stt_base_url="", stt_token="")
+            with (
+                patch("stt_to_subtitle.orchestrator.list_external_models", return_value=["model-a"]) as check,
+                TestClient(create_backend_app(settings)) as client,
+            ):
+                base = "/api/v1/settings/external-models"
+                target = base + "/venice"
+                self.assertEqual(client.put(base + "/retired", json={}).status_code, 422)
+                stored = client.put(target, json={"credential": " test-venice-key ", "base_url": "https://ignored.test"})
+                self.assertEqual(stored.json()["base_url"], "https://api.venice.ai/api/v1")
+                self.assertFalse(stored.json()["configured"])
+                check.assert_not_called()
+                checked = client.post(target + "/probe")
+                self.assertEqual(checked.json()["models"], ["model-a"])
+                self.assertEqual(check.call_args.kwargs["credential"], "test-venice-key")
+                selected = client.put(target + "/model", json={"model": "model-a"})
+                self.assertTrue(selected.json()["configured"])
+                listed = client.get(base)
+                self.assertEqual([item["provider"] for item in listed.json()["items"]], ["openrouter", "venice"])
+                cleared = client.put(target, json={"clear_credential": True})
+                self.assertFalse(cleared.json()["credential_configured"])
+                check.assert_called_once()
+                for response in (stored, checked, selected, listed, cleared):
+                    self.assertNotIn("test-venice-key", response.text)
+
+    def test_openrouter_routing_persists_and_rejects_stale_or_ineligible_pins(self) -> None:
+        from fastapi.testclient import TestClient
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = BackendSettings(state_dir=root / "state", media_root=root, stt_base_url="", stt_token="")
+            target = "/api/v1/settings/external-models/openrouter"
+            model = "org/model"
+            selection = {"model": model, "upstream_provider": "host/fp8", "zdr": True}
+            with (
+                patch("stt_to_subtitle.orchestrator.list_external_models", return_value=[model, "org/b"]),
+                patch("stt_to_subtitle.orchestrator.list_openrouter_providers", return_value=[
+                    {"tag": "host/fp8", "name": "Host", "zdr": True, "safety_retention": False},
+                    {"tag": "unsupported", "name": "No", "zdr": False, "safety_retention": False},
+                    {"tag": "safety", "name": "Safety", "zdr": True, "safety_retention": True},
+                ]) as providers,
+                TestClient(create_backend_app(settings)) as client,
+            ):
+                client.put(target, json={"credential": "secret-api-key"}).raise_for_status()
+                client.post(target + "/probe").raise_for_status()
+                client.put(target + "/model", json={"model": model}).raise_for_status()
+                self.assertEqual(client.get(target + "/providers", params={"model": "unknown"}).status_code, 400)
+                providers.assert_not_called()
+                listed = client.get(target + "/providers", params={"model": model})
+                self.assertEqual(len(listed.json()["items"]), 3)
+                self.assertNotIn("secret-api-key", listed.text)
+                for tag in ("unsupported", "missing", "safety"):
+                    rejected = client.put(target + "/routing", json={**selection, "upstream_provider": tag})
+                    self.assertEqual(rejected.status_code, 400)
+                saved = client.put(target + "/routing", json=selection)
+                self.assertEqual(saved.status_code, 200)
+                self.assertNotIn("secret-api-key", saved.text)
+                self.assertTrue(saved.json()["zdr"])
+                self.assertEqual(saved.json()["upstream_provider"], "host/fp8")
+                self.assertEqual(client.put(target + "/routing", json={"zdr": False}).status_code, 422)
+                self.assertEqual(client.post(target + "/probe").json()["upstream_provider"], "host/fp8")
+            with TestClient(create_backend_app(settings)) as client:
+                profile = client.get("/api/v1/settings/external-models").json()["items"][0]
+                self.assertTrue(profile["zdr"])
+                self.assertEqual(profile["upstream_provider"], "host/fp8")
+                changed = client.put(target + "/model", json={"model": "org/b"}).json()
+                self.assertIsNone(changed["upstream_provider"])
+                self.assertTrue(changed["zdr"])
+                stale = client.put(target + "/routing", json={**selection, "upstream_provider": None})
+                self.assertEqual(stale.status_code, 400)
+
+    def test_restart_passes_openrouter_provider_pin(self) -> None:
+        from fastapi.testclient import TestClient
+        from stt_to_subtitle.backend_api import create_backend_app
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            settings = BackendSettings(state_dir=root / "state", media_root=root, stt_base_url="", stt_token="")
+            with TestClient(create_backend_app(settings)) as client:
+                service = client.app.state.orchestrator
+                service.stop()
+                job = service.store.create(
+                    job_id="restart", source_rel="test.mkv", force_overwrite=False, options={},
+                    operation="external_review",
+                )
+                with patch.object(service, "restart_translation", return_value=job) as restart:
+                    response = client.post("/api/v1/jobs/restart/restart-translation", json={"model": "deepseek/deepseek-v4.1-flash", "upstream_provider": "wafer/mxfp4"})
+                self.assertEqual(response.status_code, 200)
+                restart.assert_called_once_with("restart", prompt_category_id=None, transcript_revision_id=None, model="deepseek/deepseek-v4.1-flash", upstream_provider="wafer/mxfp4")
+                invalid = client.post("/api/v1/jobs/restart/restart-translation", json={"upstream_provider": "invalid provider"})
+                self.assertEqual(invalid.status_code, 422)
+
+    def test_translation_routes_use_optional_models_without_requesting_external_review(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state", media_root=media_root,
+                stt_base_url="", stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                client.app.state.orchestrator.stop()
+                with patch(
+                    "stt_to_subtitle.backend_jobs_api.service_from_request"
+                ) as service:
+                    create = service.return_value.create_phase_translation_jobs
+                    create.return_value = []
+                    for path, stage, mode in (
+                        ("draft-translate", "draft", "draft_only"),
+                        ("review-translate", "review", "review_existing"),
+                        ("translate", "draft", "draft_only"),
+                        ("translate", "review", "review_existing"),
+                    ):
+                        with self.subTest(path=path):
+                            url = f"/api/v1/jobs/actions/{path}"
+                            payload = {
+                                "job_ids": ["draft-job"], "prompt_category_id": "jav",
+                                "translation_mode": mode,
+                            }
+                            for selection in (
+                                {},
+                                {"provider": "venice", "model": "model-a"},
+                                {"provider": "openrouter", "model": "model-b", "upstream_provider": "wafer"},
+                            ):
+                                create.reset_mock()
+                                response = client.post(url, json={**payload, **selection})
+                                self.assertEqual(response.status_code, 201)
+                                create.assert_called_once_with(
+                                    ["draft-job"], prompt_category_id="jav", stage=stage,
+                                    provider=selection.get("provider"), model=selection.get("model"),
+                                    upstream_provider=selection.get("upstream_provider"),
+                                )
+                            service.return_value.create_external_review_jobs.assert_not_called()
+                            invalid = client.post(url, json={**payload, "replace_subtitles": True})
+                            self.assertEqual(invalid.status_code, 422)
+
+    def test_external_review_passes_subtitle_replacement_choice(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state",
+                media_root=media_root,
+                stt_base_url="",
+                stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                client.app.state.orchestrator.stop()
+                with patch(
+                    "stt_to_subtitle.backend_jobs_api.service_from_request"
+                ) as service_from_request:
+                    create = (
+                        service_from_request.return_value
+                        .create_external_review_jobs
+                    )
+                    create.return_value = []
+                    request = {
+                        "job_ids": ["review-job"],
+                        "provider": "venice",
+                        "model": "model",
+                    }
+                    invalid = client.post(
+                        "/api/v1/jobs/actions/external-review",
+                        json={**request, "prompt_category_id": "jav"},
+                    )
+                    self.assertEqual(invalid.status_code, 422)
+                    create.assert_not_called()
+                    selected = client.post(
+                        "/api/v1/jobs/actions/external-review",
+                        json={**request, "replace_subtitles": True},
+                    )
+                    self.assertEqual(selected.status_code, 201)
+                    create.assert_called_with(
+                        ["review-job"],
+                        provider="venice",
+                        model="model",
+                        replace_subtitles=True,
+                    )
+                    preserved = client.post(
+                        "/api/v1/jobs/actions/external-review", json=request
+                    )
+                    self.assertEqual(preserved.status_code, 201)
+                    create.assert_called_with(
+                        ["review-job"],
+                        provider="venice",
+                        model="model",
+                        replace_subtitles=False,
+                    )
+
+    def test_ollama_models_can_be_listed_and_unloaded(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state",
+                media_root=media_root,
+                stt_base_url="http://runtime:8100",
+                stt_token="",
+                ollama_vram_guard_base_url="http://ollama.test:11434",
+                ollama_vram_guard_target_model="gemma:test",
+            )
+            with patch(
+                "stt_to_subtitle.backend_settings_api.OllamaClient"
+            ) as client_class:
+                ollama = client_class.return_value
+                ollama.loaded_models.side_effect = [
+                    {"gemma:test"},
+                    {"gemma:test"},
+                    set(),
+                    set(),
+                ]
+                with TestClient(create_backend_app(settings)) as client:
+                    client.app.state.orchestrator.stop()
+                    self.assertEqual(
+                        client.get("/api/v1/operations/ollama/models").json(),
+                        {"models": ["gemma:test"]},
+                    )
+                    response = client.post(
+                        "/api/v1/operations/ollama/models/unload",
+                        json={"model": "gemma:test"},
+                    )
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(
+                        response.json(),
+                        {"models": [], "unloaded": True},
+                    )
+                    ollama.unload.assert_called_once_with("gemma:test")
+                    missing = client.post(
+                        "/api/v1/operations/ollama/models/unload",
+                        json={"model": "unknown"},
+                    )
+                    self.assertEqual(missing.status_code, 404)
+                    ollama.unload.assert_called_once()
+
     def test_exposes_complete_versioned_api_without_html_routes(self) -> None:
         from stt_to_subtitle.backend_api import create_backend_app
 
@@ -63,6 +327,8 @@ class BackendAPIBoundaryTests(unittest.TestCase):
         )
         self.assertIn("/api/v1/settings/subtitle-validator", paths)
         self.assertIn("/api/v1/settings/external-models", paths)
+        self.assertNotIn("/api/v1/settings/external-models/{provider}/login", paths)
+        self.assertNotIn("/api/v1/settings/external-models/{provider}/login/{login_id}", paths)
         self.assertIn(
             "/api/v1/settings/external-models/{provider}/probe",
             paths,
@@ -87,6 +353,8 @@ class BackendAPIBoundaryTests(unittest.TestCase):
         self.assertIn("/api/v1/settings/prompt-drafts", paths)
         self.assertNotIn("/api/v1/comparisons", paths)
         self.assertIn("/api/v1/operations/metrics", paths)
+        self.assertIn("/api/v1/operations/ollama/models", paths)
+        self.assertIn("/api/v1/operations/ollama/models/unload", paths)
         self.assertIn(
             "/api/v1/operations/metrics/media-durations",
             paths,
@@ -336,6 +604,11 @@ class BackendAPIBoundaryTests(unittest.TestCase):
                 jobs = client.get("/api/v1/jobs")
                 dashboard = client.get("/api/v1/dashboard")
                 settings_response = client.get("/api/v1/settings")
+                capabilities = client.get("/api/v1/capabilities")
+                openrouter = client.put(
+                    "/api/v1/settings/external-models/openrouter",
+                    json={"credential": "legacy-key"},
+                )
 
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.json()["status"], "ok")
@@ -362,6 +635,14 @@ class BackendAPIBoundaryTests(unittest.TestCase):
             },
         )
         self.assertEqual(settings_response.status_code, 200)
+        self.assertEqual(capabilities.status_code, 200)
+        self.assertEqual(
+            capabilities.json()["external_model_providers"],
+            ["openrouter", "venice"],
+        )
+        self.assertEqual(openrouter.status_code, 200)
+        self.assertTrue(openrouter.json()["credential_configured"])
+        self.assertNotIn("legacy-key", openrouter.text)
         self.assertNotIn(
             "stt_token",
             settings_response.json()["servers"],
@@ -551,6 +832,246 @@ class BackendAPIBoundaryTests(unittest.TestCase):
         self.assertEqual(paged.status_code, 200)
         self.assertEqual(paged.json()["total"], 2)
         self.assertEqual(len(paged.json()["items"]), 1)
+
+    def test_completed_phase_filter_finds_results_while_later_steps_are_running(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media = root / "media"
+            media.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state", media_root=media,
+                stt_base_url="", stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                service = client.app.state.orchestrator
+                service.stop()
+                for job_id, operation, status, parent in (
+                    ("transcribed", "transcribe", "transcription_completed", None),
+                    ("root", "transcribe", "transcription_completed", None),
+                    ("draft-running", "draft_translate", "translation_running", "root"),
+                    ("queued", "transcribe", "queued", None),
+                    ("draft-done", "draft_translate", "completed", None),
+                    ("review-waiting", "review_translate", "transcribed", "draft-done"),
+                    ("legacy", "full", "completed", None),
+                ):
+                    options = {"pipeline_parent_job_id": parent} if parent else {}
+                    if job_id == "legacy":
+                        options["translation_prompt"] = {"translation_mode": "draft_and_review"}
+                    service.store.create(
+                        job_id=job_id, source_rel=f"{parent or job_id}.mkv",
+                        force_overwrite=False, operation=operation, options=options,
+                    )
+                    service.store.update(job_id, status=status)
+                service.store.update("legacy", transcript_path="/synthetic/transcript.json")
+                before = service.store.list_jobs(limit=None)
+                transcription = client.get("/api/v1/jobs", params={
+                    "completed_phase": "transcription",
+                }).json()
+                running = client.get("/api/v1/jobs", params={
+                    "completed_phase": "transcription", "state": "running",
+                }).json()
+                draft = client.get("/api/v1/jobs", params={
+                    "completed_phase": "draft_translation",
+                }).json()
+                review = client.get("/api/v1/jobs", params={
+                    "completed_phase": "review_translation",
+                }).json()
+                paged = client.get("/api/v1/jobs", params={
+                    "completed_phase": "transcription", "limit": 1, "offset": 1,
+                }).json()
+                invalid = client.get("/api/v1/jobs", params={"completed_phase": "unknown"})
+                self.assertEqual(service.store.list_jobs(limit=None), before)
+
+        self.assertEqual({item["id"] for item in transcription["items"]}, {
+            "transcribed", "draft-running", "legacy",
+        })
+        self.assertEqual([item["id"] for item in running["items"]], ["draft-running"])
+        self.assertEqual({item["id"] for item in draft["items"]}, {"review-waiting", "legacy"})
+        self.assertEqual([item["id"] for item in review["items"]], ["legacy"])
+        self.assertEqual(paged["total"], 3)
+        self.assertEqual(len(paged["items"]), 1)
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_job_list_filters_completed_legacy_translation_by_displayed_stage(
+        self,
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state",
+                media_root=media_root,
+                stt_base_url="http://runtime:8100",
+                stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                service = client.app.state.orchestrator
+                service.stop()
+                for index in range(3):
+                    job = service.store.create(
+                        job_id=f"legacy-draft-{index}",
+                        source_rel=f"legacy-{index}.mkv",
+                        force_overwrite=False,
+                        options={"translation_prompt": {"translation_mode": "draft_only"}},
+                        operation="translate",
+                    )
+                    service.store.update(job.id, status="completed")
+                for index in range(2):
+                    job = service.store.create(
+                        job_id=f"independent-draft-{index}",
+                        source_rel=f"independent-{index}.mkv",
+                        force_overwrite=False,
+                        options={},
+                        operation="draft_translate",
+                    )
+                    service.store.update(job.id, status="completed")
+                review = service.store.create(
+                    job_id="legacy-review",
+                    source_rel="review.mkv",
+                    force_overwrite=False,
+                    options={"translation_prompt": {"translation_mode": "draft_and_review"}},
+                    operation="full",
+                )
+                service.store.update(review.id, status="completed")
+
+                completed = client.get("/api/v1/jobs", params={"state": "done"})
+                drafts = client.get(
+                    "/api/v1/jobs",
+                    params={"state": "done", "phase": "draft_translation"},
+                )
+                independent = client.get(
+                    "/api/v1/jobs",
+                    params={"state": "done", "operation": "draft_translate"},
+                )
+
+        self.assertEqual(completed.json()["total"], 6)
+        self.assertEqual(
+            {item["id"] for item in drafts.json()["items"]},
+            {
+                "legacy-draft-0", "legacy-draft-1", "legacy-draft-2",
+                "independent-draft-0", "independent-draft-1",
+            },
+        )
+        self.assertEqual(drafts.json()["total"], 5)
+        self.assertTrue(all(
+            item["display_phase"] == "draft_translation"
+            for item in drafts.json()["items"]
+        ))
+        self.assertEqual(independent.json()["total"], 2)
+
+    def test_job_list_classifies_waiting_legacy_translation_from_prompt_mode(
+        self,
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state",
+                media_root=media_root,
+                stt_base_url="http://runtime:8100",
+                stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                service = client.app.state.orchestrator
+                service.stop()
+                for mode in ("draft_only", "review_existing", "draft_and_review"):
+                    job = service.store.create(
+                        job_id=mode,
+                        source_rel=f"{mode}.mkv",
+                        force_overwrite=False,
+                        options={"translation_prompt": {"translation_mode": mode}},
+                        operation="full",
+                    )
+                    service.store.update(job.id, status="transcribed")
+
+                results = {
+                    phase: client.get(
+                        "/api/v1/jobs",
+                        params={"state": "waiting", "phase": phase},
+                    ).json()
+                    for phase in (
+                        "draft_translation", "review_translation", "translation"
+                    )
+                }
+
+        self.assertEqual(
+            {phase: [item["id"] for item in result["items"]]
+             for phase, result in results.items()},
+            {
+                "draft_translation": ["draft_only"],
+                "review_translation": ["review_existing"],
+                "translation": ["draft_and_review"],
+            },
+        )
+        self.assertTrue(all(
+            item["display_phase"] == phase
+            for phase, result in results.items()
+            for item in result["items"]
+        ))
+
+    def test_job_list_shows_review_waiting_when_its_draft_is_done(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            settings = BackendSettings(
+                state_dir=root / "state",
+                media_root=media_root,
+                stt_base_url="http://runtime:8100",
+                stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                service = client.app.state.orchestrator
+                service.stop()
+                draft = service.store.create(
+                    job_id="draft-done",
+                    source_rel="workflow.mkv",
+                    force_overwrite=False,
+                    options={},
+                    operation="draft_translate",
+                )
+                service.store.update(draft.id, status="completed")
+                review = service.store.create(
+                    job_id="review-waiting",
+                    source_rel="workflow.mkv",
+                    force_overwrite=False,
+                    options={"pipeline_parent_job_id": draft.id},
+                    operation="review_translate",
+                )
+                service.store.update(review.id, status="transcribed")
+
+                current = client.get("/api/v1/jobs")
+                waiting = client.get(
+                    "/api/v1/jobs",
+                    params={"phase": "review_translation", "state": "waiting"},
+                )
+                completed_draft = client.get(
+                    "/api/v1/jobs",
+                    params={"phase": "draft_translation", "state": "done"},
+                )
+
+        self.assertEqual(current.json()["total"], 1)
+        self.assertEqual(current.json()["items"][0]["id"], "review-waiting")
+        self.assertEqual(waiting.json()["total"], 1)
+        self.assertEqual(completed_draft.json()["total"], 0)
 
     def test_job_detail_separates_duplicate_branch_from_primary_lineage(self) -> None:
         from fastapi.testclient import TestClient
@@ -1136,6 +1657,76 @@ class BackendAPIBoundaryTests(unittest.TestCase):
         self.assertFalse(untracked["has_system_subtitle"])
         self.assertTrue(untracked["has_untracked_subtitle"])
         self.assertIsNone(untracked["latest_subtitle_job_id"])
+
+    def test_media_api_exposes_completed_transcription_job(self) -> None:
+        from fastapi.testclient import TestClient
+
+        from stt_to_subtitle.backend_api import create_backend_app
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            media_root = root / "media"
+            media_root.mkdir()
+            (media_root / "completed.mp4").write_bytes(b"media")
+            (media_root / "pending.mp4").write_bytes(b"media")
+            settings = BackendSettings(
+                state_dir=root / "state",
+                media_root=media_root,
+                stt_base_url="http://runtime:8100",
+                stt_token="",
+            )
+            with TestClient(create_backend_app(settings)) as client:
+                service = client.app.state.orchestrator
+                service.stop()
+                job = service.store.create(
+                    job_id="completed-transcription",
+                    source_rel="completed.mp4",
+                    force_overwrite=False,
+                    options={"backend": "hybrid"},
+                    operation="transcribe",
+                )
+                service.store.update(
+                    job.id,
+                    status="transcription_completed",
+                )
+
+                response = client.get("/api/v1/media")
+                duplicate = client.post(
+                    "/api/v1/jobs",
+                    json={
+                        "source_rels": ["completed.mp4"],
+                        "operation": "transcribe",
+                        "options": {"backend": "hybrid"},
+                    },
+                )
+
+        self.assertEqual(response.status_code, 200)
+        files = {
+            item["path"]: item for item in response.json()["files"]
+        }
+        completed = files["completed.mp4"]
+        self.assertEqual(
+            completed["latest_transcription_job_id"],
+            "completed-transcription",
+        )
+        self.assertEqual(
+            completed["latest_transcription_job_status"],
+            "transcription_completed",
+        )
+        self.assertTrue(completed["has_completed_transcription"])
+        self.assertFalse(completed["can_start_transcription"])
+        self.assertEqual(
+            completed["transcription_registration_blocker"],
+            "completed",
+        )
+        pending = files["pending.mp4"]
+        self.assertIsNone(pending["latest_transcription_job_id"])
+        self.assertFalse(pending["has_completed_transcription"])
+        self.assertTrue(pending["can_start_transcription"])
+        self.assertIsNone(pending["transcription_registration_blocker"])
+        self.assertEqual(duplicate.status_code, 400)
+        self.assertIn("전사가 이미 완료", duplicate.json()["detail"])
+        self.assertIn("작업 상세", duplicate.json()["detail"])
 
     def test_media_api_pages_folders_without_hiding_the_total(self) -> None:
         from fastapi.testclient import TestClient

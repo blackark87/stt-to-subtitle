@@ -12,6 +12,7 @@ import subprocess
 from urllib.parse import urlsplit
 from xml.etree import ElementTree
 
+from .ollama_vram_guard import OllamaVRAMGuardSettings
 from .subtitle_validation import discover_external_subtitles
 
 MEDIA_EXTENSIONS = {
@@ -45,6 +46,7 @@ IGNORED_DIRECTORY_NAMES = {
     "@tmp",
     "extrafanart",
 }
+IGNORED_DIRECTORY_PREFIXES = (".subtitle-backup-",)
 IGNORED_FILE_NAMES = {
     ".ds_store",
     "desktop.ini",
@@ -57,7 +59,10 @@ MULTIPART_STEM_PATTERN = re.compile(
 
 
 def _is_ignored_directory(name: str) -> bool:
-    return name.casefold() in IGNORED_DIRECTORY_NAMES
+    folded = name.casefold()
+    return folded in IGNORED_DIRECTORY_NAMES or folded.startswith(
+        IGNORED_DIRECTORY_PREFIXES
+    )
 
 
 def _is_ignored_file(name: str) -> bool:
@@ -333,44 +338,23 @@ class SubtitleValidatorSettings:
 
     def normalized(self) -> SubtitleValidatorSettings:
         provider = self.provider.strip().lower()
-        region = self.region.strip().lower()
-        if provider not in {"openrouter", "bedrock", "openai_compatible"}:
+        if provider != "openai_compatible":
             raise ValueError("지원하지 않는 외부 모델 제공자입니다.")
-        required = [("검증 모델", self.model)]
-        if provider == "openrouter":
-            required.append(("OpenRouter API 키", self.token))
-        elif provider == "bedrock":
-            required.extend(
-                (
-                    ("Amazon Bedrock 리전", self.region),
-                    ("Amazon Bedrock API 키", self.token),
-                )
-            )
-        else:
-            required.append(("OpenAI 호환 API 주소", self.base_url))
+        required = [
+            ("검증 모델", self.model),
+            ("OpenAI 호환 API 주소", self.base_url),
+        ]
         missing = [name for name, value in required if not value.strip()]
         if missing:
             raise ValueError(f"필수 검증 설정이 없습니다: {', '.join(missing)}")
-        if provider == "bedrock" and not re.fullmatch(
-            r"[a-z]{2}(?:-gov)?-[a-z]+-\d+",
-            region,
-        ):
-            raise ValueError("Amazon Bedrock 리전 형식이 올바르지 않습니다.")
         return SubtitleValidatorSettings(
             provider=provider,
-            base_url=(
-                "https://openrouter.ai/api/v1"
-                if provider == "openrouter"
-                else ""
-                if provider == "bedrock"
-                else normalize_server_url(
-                    self.base_url,
-                    "SUBTITLE_VALIDATOR_BASE_URL",
-                )
+            base_url=normalize_server_url(
+                self.base_url, "SUBTITLE_VALIDATOR_BASE_URL"
             ),
             token=self.token,
             model=self.model.strip(),
-            region=region if provider == "bedrock" else "",
+            region="",
         )
 
 
@@ -403,6 +387,11 @@ class BackendSettings:
     translation_read_timeout_seconds: float = 600.0
     translation_stt_hard_breaker_hosts: tuple[str, ...] = ()
     translation_stt_hard_breaker_timeout_seconds: float = 600.0
+    ollama_vram_guard_base_url: str = ""
+    ollama_vram_guard_target_model: str = ""
+    ollama_vram_guard_drain_timeout_seconds: float = 600.0
+    ollama_vram_guard_poll_interval_seconds: float = 1.0
+    ollama_vram_guard_request_timeout_seconds: float = 30.0
 
     @classmethod
     def from_env(cls) -> BackendSettings:
@@ -502,6 +491,32 @@ class BackendSettings:
                     "600",
                 )
             ),
+            ollama_vram_guard_base_url=os.environ.get(
+                "OLLAMA_VRAM_GUARD_BASE_URL",
+                "",
+            ).strip().rstrip("/"),
+            ollama_vram_guard_target_model=os.environ.get(
+                "OLLAMA_VRAM_GUARD_TARGET_MODEL",
+                "",
+            ).strip(),
+            ollama_vram_guard_drain_timeout_seconds=float(
+                os.environ.get(
+                    "OLLAMA_VRAM_GUARD_DRAIN_TIMEOUT_SECONDS",
+                    "600",
+                )
+            ),
+            ollama_vram_guard_poll_interval_seconds=float(
+                os.environ.get(
+                    "OLLAMA_VRAM_GUARD_POLL_INTERVAL_SECONDS",
+                    "1",
+                )
+            ),
+            ollama_vram_guard_request_timeout_seconds=float(
+                os.environ.get(
+                    "OLLAMA_VRAM_GUARD_REQUEST_TIMEOUT_SECONDS",
+                    "30",
+                )
+            ),
         )
 
     @property
@@ -563,6 +578,23 @@ class BackendSettings:
                     "TRANSLATION_STT_HARD_BREAKER_HOSTS must contain "
                     "comma-separated host names or IP addresses"
                 )
+        self.ollama_vram_guard_settings.validate()
+
+    @property
+    def ollama_vram_guard_settings(self) -> OllamaVRAMGuardSettings:
+        return OllamaVRAMGuardSettings(
+            base_url=self.ollama_vram_guard_base_url,
+            target_model=self.ollama_vram_guard_target_model,
+            drain_timeout_seconds=(
+                self.ollama_vram_guard_drain_timeout_seconds
+            ),
+            poll_interval_seconds=(
+                self.ollama_vram_guard_poll_interval_seconds
+            ),
+            request_timeout_seconds=(
+                self.ollama_vram_guard_request_timeout_seconds
+            ),
+        )
 
     def remote_servers(self) -> RemoteServerSettings:
         return RemoteServerSettings(
@@ -1030,8 +1062,11 @@ class MediaLibrary:
     def _describe_media(self, path: Path) -> dict[str, object]:
         relative = path.relative_to(self.root).as_posix()
         file_stat = path.stat()
-        srt_subtitle = path.with_name(f"{path.stem}.ko.srt")
-        ass_subtitle = path.with_name(f"{path.stem}.ko.ass")
+        localized_formats = [
+            extension
+            for extension in ("srt", "ass")
+            if path.with_name(f"{path.stem}.ko.{extension}").is_file()
+        ]
         external_subtitles = discover_external_subtitles(path)
         metadata = self._media_metadata(path)
         return {
@@ -1043,7 +1078,8 @@ class MediaLibrary:
             ),
             "modified_at": float(file_stat.st_mtime),
             "duration_seconds": self._media_duration(path, file_stat),
-            "has_subtitle": srt_subtitle.is_file() or ass_subtitle.is_file(),
+            "has_subtitle": bool(localized_formats),
+            "localized_subtitle_formats": localized_formats,
             "has_external_subtitle": bool(external_subtitles),
             "external_subtitle_formats": [
                 subtitle.suffix.lower().lstrip(".")

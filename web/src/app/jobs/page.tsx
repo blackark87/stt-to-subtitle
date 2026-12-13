@@ -4,6 +4,8 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "@/components/Icon";
+import { configuredModels, TranslationAction } from "@/components/TranslationAction";
+import { ExternalReviewSubtitleDialog } from "@/components/ExternalReviewSubtitleDialog";
 import { Freshness } from "@/components/Freshness";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
 import { Pagination } from "@/components/Pagination";
@@ -12,7 +14,6 @@ import {
   JOB_PHASES,
   JOB_OPERATIONS,
   PUBLIC_JOB_PHASES,
-  PUBLIC_JOB_OPERATIONS,
   OPERATION_LABEL,
   PHASE_LABEL,
   STATE_LABEL,
@@ -32,6 +33,9 @@ import { useLiveQuery } from "@/lib/useLiveQuery";
 
 const JOBS_INTERVAL_MS = 5000;
 const PAGE_SIZE = 20;
+const COMPLETED_PHASES = [
+  "transcription", "draft_translation", "review_translation", "external_review",
+] as const;
 
 const BADGE_CLASS: Record<JobState, string> = {
   running: "b run dot",
@@ -70,6 +74,12 @@ export default function JobsPage() {
     searchParams.getAll("operation").filter((value): value is JobOperation => JOB_OPERATIONS.includes(value as JobOperation)),
     [searchParams],
   );
+  const completedPhaseFilter = useMemo(() =>
+    searchParams.getAll("completed_phase").filter(
+      (value) => COMPLETED_PHASES.some((phase) => phase === value),
+    ),
+    [searchParams],
+  );
   const pageValue = Number(searchParams.get("page") ?? "1");
   const page = Number.isSafeInteger(pageValue) && pageValue > 0 ? pageValue : 1;
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
@@ -78,6 +88,11 @@ export default function JobsPage() {
   const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [translationPromptId, setTranslationPromptId] = useState("");
   const [externalModelKey, setExternalModelKey] = useState("");
+  const [externalReviewSelection, setExternalReviewSelection] = useState<{
+    ids: string[];
+    provider: ExternalModelProvider;
+    model: string;
+  } | null>(null);
 
   const fetcher = useCallback(
     () => api.jobs({
@@ -85,9 +100,10 @@ export default function JobsPage() {
       offset: (page - 1) * PAGE_SIZE,
       state: stateFilter.length ? stateFilter : undefined,
       phase: phaseFilter.length ? phaseFilter : undefined,
+      completedPhase: completedPhaseFilter.length ? completedPhaseFilter : undefined,
       operation: operationFilter.length ? operationFilter : undefined,
     }),
-    [operationFilter, page, phaseFilter, stateFilter],
+    [completedPhaseFilter, operationFilter, page, phaseFilter, stateFilter],
   );
   const { data, status, error, updatedAt, refreshing, refresh } = useLiveQuery(fetcher, JOBS_INTERVAL_MS);
   const transcribers = useLiveQuery(useCallback(() => api.transcribers(), []), 60000);
@@ -113,9 +129,15 @@ export default function JobsPage() {
     router.replace(suffix ? `/jobs?${suffix}` : "/jobs", { scroll: false });
   }, [data, page, pageCount, router, searchParams]);
 
-  const setFilter = (key: "state" | "phase" | "operation", next: readonly string[]) => {
+  const setFilter = (key: "state" | "phase" | "completed_phase", next: readonly string[]) => {
     const params = new URLSearchParams(searchParams.toString());
     params.delete(key);
+    if (key === "completed_phase" && next.length) {
+      for (const conflicting of ["phase", "state", "operation", "reason_code"]) {
+        params.delete(conflicting);
+      }
+    }
+    if (key === "phase") params.delete("operation");
     params.delete("page");
     next.forEach((value) => params.append(key, value));
     const suffix = params.toString();
@@ -126,6 +148,7 @@ export default function JobsPage() {
     const params = new URLSearchParams(searchParams.toString());
     params.delete("state");
     params.delete("phase");
+    params.delete("completed_phase");
     params.delete("operation");
     params.delete("reason_code");
     params.delete("page");
@@ -144,7 +167,7 @@ export default function JobsPage() {
     setActionNotice(null);
   };
 
-  const activeFilterCount = stateFilter.length + phaseFilter.length + operationFilter.length;
+  const activeFilterCount = stateFilter.length + phaseFilter.length + operationFilter.length + completedPhaseFilter.length;
 
   const selectedJobs = useMemo(
     () => jobs.filter((job) => selected.has(job.id)),
@@ -158,7 +181,7 @@ export default function JobsPage() {
     .filter((job) => canPauseTranslation(asJobState(job.state), job.phase))
     .map((job) => job.id);
   const draftTranslationIds = selectedJobs
-    .filter((job) => job.operation === "transcribe" && job.status === "transcription_completed")
+    .filter((job) => job.operation === "transcribe" && job.status === "transcription_completed" && !job.options.transcript_review_audio)
     .map((job) => job.id);
   const reviewTranslationIds = selectedJobs
     .filter((job) => (
@@ -172,24 +195,9 @@ export default function JobsPage() {
   const externalReviewIds = selectedJobs
     .filter((job) => job.status === "completed" && job.operation === "review_translate")
     .map((job) => job.id);
-  const externalModels = (settings.data?.external_models ?? []).flatMap((profile) =>
-    profile.configured && profile.selected_model
-      ? [{
-        key: `${profile.provider}\u0000${profile.selected_model}`,
-        provider: profile.provider,
-        model: profile.selected_model,
-      }]
-      : [],
-  );
-  const effectiveExternalModelKey = externalModels.some(
-    (item) => item.key === externalModelKey,
-  )
-    ? externalModelKey
-    : externalModels.length === 1
-      ? externalModels[0]?.key ?? ""
-      : "";
-  const [externalProvider = "", externalModel = ""] =
-    effectiveExternalModelKey.split("\u0000");
+  const externalModels = configuredModels(settings.data?.external_models);
+  const selectedComparison = externalModels.find((item) => item.key === externalModelKey)
+    ?? (!externalModelKey && externalModels.length === 1 ? externalModels[0] : undefined);
   const stopIds = selectedJobs
     .filter((job) => canStopJob(asJobState(job.state)))
     .map((job) => job.id);
@@ -229,8 +237,24 @@ export default function JobsPage() {
         active={refreshing || transcribers.refreshing || prompts.refreshing || settings.refreshing || busy}
         message={busy ? "선택한 작업을 처리하는 중입니다" : "작업 목록을 불러오는 중입니다"}
       />
+      <ExternalReviewSubtitleDialog
+        open={externalReviewSelection !== null}
+        count={externalReviewSelection?.ids.length ?? 0}
+        onDismiss={() => setExternalReviewSelection(null)}
+        onChoose={(replaceSubtitles) => {
+          const selection = externalReviewSelection;
+          setExternalReviewSelection(null);
+          if (!selection) return;
+          void run(
+            selection.ids,
+            (ids) => api.externalReviewJobs(ids, selection.provider, selection.model, replaceSubtitles),
+            `${selection.ids.length}건의 외부 모델 검토를 시작했습니다.`,
+          );
+        }}
+      />
       <header className="topbar">
         <h1>작업 목록</h1>
+        {activeFilterCount > 0 && <button type="button" className="btn sec sm" onClick={clearFilters}>필터 초기화</button>}
         <span className="topbar-spacer" />
         <Freshness status={status} updatedAt={updatedAt} error={error} refreshing={refreshing} />
         <button type="button" className="btn sec sm" disabled={refreshing} onClick={() => void refresh()}>
@@ -240,31 +264,39 @@ export default function JobsPage() {
       </header>
 
       <div className="content">
-        <section className="card">
-          <div className="card-head">
-            <h2>필터</h2>
-            {activeFilterCount ? (
-              <button type="button" className="btn sec sm" onClick={clearFilters}>
-                전체 해제
-              </button>
-            ) : null}
-          </div>
+        <details className="card disclosure job-filters" open>
+          <summary>작업 필터{activeFilterCount > 0 && <span className="n">{activeFilterCount}</span>}</summary>
           <div className="card-body">
             <div className="job-filter-stack">
               <div className="job-filter-row">
-                <strong>작업 종류</strong>
-                <div className="rail">
-                  {PUBLIC_JOB_OPERATIONS.map((operation) => {
-                    const on = operationFilter.includes(operation);
-                    return <button key={operation} type="button" aria-pressed={on} className={on ? "chip on" : "chip"} onClick={() => {
+                <strong title="후속 단계가 진행 중인 작업도 포함합니다">완료한 단계</strong>
+                <div className="rail" role="group" aria-label="완료한 단계">
+                  {COMPLETED_PHASES.map((phase) => {
+                    const on = completedPhaseFilter.includes(phase);
+                    return <button key={phase} type="button" aria-pressed={on} className={on ? "chip on" : "chip"} onClick={() => {
                       setSelected(new Set());
-                      setFilter("operation", on ? operationFilter.filter((value) => value !== operation) : [...operationFilter, operation]);
-                    }}>{OPERATION_LABEL[operation]}</button>;
+                      setFilter("completed_phase", on ? [] : [phase]);
+                    }}>{PHASE_LABEL[phase]} 완료</button>;
                   })}
                 </div>
               </div>
+              {operationFilter.length ? (
+                <div className="job-filter-row">
+                  <strong>기존 링크의 작업 종류</strong>
+                  <div className="rail">
+                    <button type="button" className="chip on" onClick={() => {
+                      const params = new URLSearchParams(searchParams.toString());
+                      params.delete("operation");
+                      params.delete("page");
+                      const suffix = params.toString();
+                      router.replace(suffix ? `/jobs?${suffix}` : "/jobs", { scroll: false });
+                      setSelected(new Set());
+                    }}>{operationFilter.map((operation) => OPERATION_LABEL[operation]).join(" · ")} 해제</button>
+                  </div>
+                </div>
+              ) : null}
               <div className="job-filter-row">
-                <strong>처리 단계</strong>
+                <strong>현재 단계</strong>
                 <div className="rail">
                   {PUBLIC_JOB_PHASES.map((phase) => {
                     const on = phaseFilter.includes(phase);
@@ -276,20 +308,20 @@ export default function JobsPage() {
                 </div>
               </div>
               <div className="job-filter-row">
-                <strong>작업 상태</strong>
+                <strong>현재 상태</strong>
                 <div className="rail">
                   {STATE_ORDER.map((state) => {
                     const on = stateFilter.includes(state);
                     return <button key={state} type="button" aria-pressed={on} className={on ? "chip on" : "chip"} onClick={() => {
                       setSelected(new Set());
                       setFilter("state", on ? [] : [state]);
-                    }}>{state === "done" ? "종료된 작업" : STATE_LABEL[state]}</button>;
+                    }}>{state === "done" ? "현재 단계 완료" : STATE_LABEL[state]}</button>;
                   })}
                 </div>
               </div>
             </div>
           </div>
-        </section>
+        </details>
 
         <section className="card">
           <div className="card-head">
@@ -311,77 +343,79 @@ export default function JobsPage() {
                 {pageSelected ? "페이지 선택 해제" : `현재 페이지 ${jobs.length}건 선택`}
               </button>
               <span className="selection-summary" aria-live="polite">{selectedJobs.length ? `${selectedJobs.length}건 선택` : "작업을 선택하세요"}</span>
-              <select
-                className="ctl sm job-translation-prompt"
-                aria-label="번역 프롬프트"
-                title="번역 프롬프트"
-                value={translationPromptId}
-                disabled={busy || prompts.status === "loading"}
-                onChange={(event) => setTranslationPromptId(event.target.value)}
-              >
-                <option value="">{prompts.status === "loading" ? "불러오는 중" : "프롬프트 선택"}</option>
-                {activePrompts.map((prompt) => (
-                  <option key={prompt.id} value={prompt.id}>{prompt.name}</option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn sec sm"
-                disabled={!draftTranslationIds.length || !translationPromptId || busy}
-                title={!draftTranslationIds.length ? "전사 완료 작업을 선택하세요." : !translationPromptId ? "번역 프롬프트를 선택하세요." : "1차 초벌 번역까지만 실행합니다."}
-                onClick={() => void run(
-                  draftTranslationIds,
-                  (ids) => api.draftTranslateJobs(ids, translationPromptId),
-                  `${draftTranslationIds.length}건의 1차 번역을 시작했습니다.`,
-                )}
-              >
-                <Icon name="play" size={13} />
-                1차 번역 {draftTranslationIds.length || ""}
-              </button>
-              <button
-                type="button"
-                className="btn sec sm"
-                disabled={!reviewTranslationIds.length || !translationPromptId || busy}
-                title={!reviewTranslationIds.length ? "1차 자막 완료 작업을 선택하세요." : !translationPromptId ? "번역 프롬프트를 선택하세요." : "기존 1차 번역을 다시 번역하지 않고 검수·교정합니다."}
-                onClick={() => void run(
-                  reviewTranslationIds,
-                  (ids) => api.reviewTranslateJobs(ids, translationPromptId),
-                  `${reviewTranslationIds.length}건의 2차 보정을 시작했습니다.`,
-                )}
-              >
-                <Icon name="play" size={13} />
-                2차 보정 {reviewTranslationIds.length || ""}
-              </button>
-              <select
-                className="ctl sm job-translation-prompt"
-                aria-label="외부 검토 모델"
-                value={effectiveExternalModelKey}
-                disabled={busy || settings.status === "loading"}
-                onChange={(event) => setExternalModelKey(event.target.value)}
-              >
-                <option value="">설정된 외부 모델 선택</option>
-                {externalModels.map((item) => (
-                  <option key={item.key} value={item.key}>{item.provider} · {item.model}</option>
-                ))}
-              </select>
-              <button
-                type="button"
-                className="btn sm"
-                disabled={!externalReviewIds.length || !externalProvider || !externalModel || busy}
-                title={!externalReviewIds.length ? "2차 번역 완료 작업을 선택하세요." : !externalModel ? "외부 모델을 선택하세요." : "외부 모델 검토 결과는 수동 게시 전까지 공개되지 않습니다."}
-                onClick={() => void run(
-                  externalReviewIds,
-                  (ids) => api.externalReviewJobs(
-                    ids,
-                    externalProvider as ExternalModelProvider,
-                    externalModel,
-                  ),
-                  `${externalReviewIds.length}건의 외부 모델 검토를 시작했습니다.`,
-                )}
-              >
-                <Icon name="play" size={13} />
-                외부 모델 검토 {externalReviewIds.length || ""}
-              </button>
+              {(draftTranslationIds.length > 0 || reviewTranslationIds.length > 0) && (
+                <select
+                  className="ctl sm job-translation-prompt"
+                  aria-label="번역 프롬프트"
+                  title="번역 프롬프트"
+                  value={translationPromptId}
+                  disabled={busy || prompts.status === "loading"}
+                  onChange={(event) => setTranslationPromptId(event.target.value)}
+                >
+                  <option value="">{prompts.status === "loading" ? "불러오는 중" : "프롬프트 선택"}</option>
+                  {activePrompts.map((prompt) => (
+                    <option key={prompt.id} value={prompt.id}>{prompt.name}</option>
+                  ))}
+                </select>
+              )}
+              {draftTranslationIds.length > 0 && (
+                <TranslationAction
+                  stage="draft"
+                  count={draftTranslationIds.length}
+                  models={externalModels}
+                  busy={busy}
+                  promptId={translationPromptId}
+                  onStart={(model) => void run(
+                    draftTranslationIds,
+                    (ids) => api.draftTranslateJobs(ids, translationPromptId, model),
+                    `${draftTranslationIds.length}건의 1차 번역을 시작했습니다.`,
+                  )}
+                />
+              )}
+              {reviewTranslationIds.length > 0 && (
+                <TranslationAction
+                  stage="review"
+                  count={reviewTranslationIds.length}
+                  models={externalModels}
+                  busy={busy}
+                  promptId={translationPromptId}
+                  onStart={(model) => void run(
+                    reviewTranslationIds,
+                    (ids) => api.reviewTranslateJobs(ids, translationPromptId, model),
+                    `${reviewTranslationIds.length}건의 2차 번역을 시작했습니다.`,
+                  )}
+                />
+              )}
+              {externalReviewIds.length > 0 && (
+                <span className="btns" role="group" aria-label="선택한 2차 결과의 외부 검토">
+                  <select
+                    className="ctl sm job-translation-prompt"
+                    aria-label="외부 검토 모델"
+                    value={selectedComparison?.key ?? ""}
+                    disabled={busy || settings.status === "loading"}
+                    onChange={(event) => setExternalModelKey(event.target.value)}
+                  >
+                    <option value="">설정된 외부 모델 선택</option>
+                    {externalModels.map((item) => (
+                      <option key={item.key} value={item.key}>{item.label}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="btn sm"
+                    disabled={!selectedComparison || busy}
+                    title={!selectedComparison ? "외부 모델을 선택하세요." : "외부 검수는 실행하고 결과의 자막 반영 여부를 선택합니다."}
+                    onClick={() => selectedComparison && setExternalReviewSelection({
+                      ids: externalReviewIds,
+                      provider: selectedComparison.provider,
+                      model: selectedComparison.model,
+                    })}
+                  >
+                    <Icon name="play" size={13} />
+                    외부 모델 검토 {externalReviewIds.length || ""}
+                  </button>
+                </span>
+              )}
               <button type="button" className="btn sec sm" disabled={!retryIds.length || busy} onClick={() => void run(retryIds, api.retryJobs)}>
                 <Icon name="refresh" size={13} />
                 재시도 {retryIds.length || ""}

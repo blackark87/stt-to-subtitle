@@ -7,15 +7,16 @@ import { Icon } from "@/components/Icon";
 import { Freshness } from "@/components/Freshness";
 import { LoadingOverlay } from "@/components/LoadingOverlay";
 import { Pagination } from "@/components/Pagination";
-import { api, type MediaFile, type MediaFolder } from "@/lib/api";
+import { api, type MediaPart, type MediaFolder } from "@/lib/api";
+import { phaseLabel, stateLabel } from "@/lib/domain";
+import { filterKey, matchingParts, stageFilters, subtitleFilters } from "@/lib/mediaStatus";
 import { useLiveQuery } from "@/lib/useLiveQuery";
 
 const MEDIA_INTERVAL_MS = 15000;
 const FOLDER_PAGE_SIZE = 20;
-type SubtitleFilter = "all" | "none" | "system" | "external" | "untracked";
 type TranscriptionBackend = "whisperjav" | "hybrid";
 type FolderSort = "name" | "modified_desc" | "modified_asc";
-type FileSort = "filename" | "created_desc" | "modified_desc" | "nfo_title" | "nfo_release_desc";
+type MediaSort = "filename" | "created_desc" | "modified_desc" | "modified_asc" | "nfo_title" | "nfo_release_desc";
 
 function duration(seconds: number | null): string {
   if (!seconds || seconds <= 0) return "재생 시간 미확인";
@@ -34,33 +35,109 @@ function folderModifiedAt(value: number | null): string {
   });
 }
 
+function JobBadge({ part, id, tone, label }: {
+  part: MediaPart; id: string; tone: string; label: string;
+}) {
+  return (
+    <Link
+      className={`b subtitle-job-link ${tone}`}
+      href={`/jobs/${encodeURIComponent(id)}`}
+      prefetch={false}
+      aria-label={`${part.name} · ${label} 작업 상세 보기`}
+    >
+      {label}
+    </Link>
+  );
+}
+
+function stateTone(state: string): string {
+  if (state === "done") return "ok";
+  if (state === "failed") return "bad";
+  if (state === "running") return "run";
+  if (state === "waiting") return "wait";
+  return "hold";
+}
+
+function PartStatus({ part }: { part: MediaPart }) {
+  const state = part.has_completed_transcription ? "done" : part.latest_transcription_job_state;
+  const missing = part.missing_subtitle_formats.join("·").toUpperCase();
+  return (
+    <div className="ma media-subtitle-status">
+      {part.latest_transcription_job_id && state ? (
+        <JobBadge part={part} id={part.latest_transcription_job_id} tone={stateTone(state)}
+          label={part.latest_transcription_job_status === "extracting"
+            ? "음원 추출 중" : `전사 ${stateLabel(state)}`} />
+      ) : !part.translation_stages.length ? <span className="b">미전사</span> : null}
+      {part.translation_stages.map(({ job_id, phase, state }) => (
+        <JobBadge key={job_id} part={part} id={job_id} tone={stateTone(state)}
+          label={`${phaseLabel(phase)} ${stateLabel(state)}`} />
+      ))}
+      {part.publication_job_id ? (
+        <JobBadge part={part} id={part.publication_job_id} tone={missing ? "bad" : "ok"}
+          label={missing ? `${missing} 누락` : "게시 완료"} />
+      ) : null}
+      {part.unpublished_job_id ? (
+        <JobBadge part={part} id={part.unpublished_job_id} tone="wait" label="미게시 결과" />
+      ) : null}
+      {part.has_external_subtitle ? (
+        <span className="b line" title={part.external_subtitle_formats.join(", ").toUpperCase()}>
+          외부 자막
+        </span>
+      ) : null}
+      {part.has_untracked_subtitle ? (
+        <span className="b hold" title={`게시 기록 없음 · ${part.localized_subtitle_formats.join(", ").toUpperCase()}`}>
+          출처 미확인 자막
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function MultipartStatus({ parts, total }: { parts: MediaPart[]; total: number }) {
+  const published = parts.filter((part) => part.publication_status === "published").length;
+  const missing = parts.filter((part) => part.publication_status === "missing").length;
+  return (
+    <details className="media-parts">
+      <summary>
+        {parts.length === total ? `${total}개 파트` : `${total}개 중 ${parts.length}개`} · 게시 {published}
+        {missing ? <span className="b bad">누락 {missing}</span> : null}
+      </summary>
+      {parts.map((part) => (
+        <div key={part.path}>
+          <strong>{part.name}</strong>
+          <PartStatus part={part} />
+        </div>
+      ))}
+    </details>
+  );
+}
+
 export default function MediaPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const folder = searchParams.get("folder") ?? "";
+  const [view, setView] = useState<"list" | "grid">("list");
   const query = searchParams.get("q") ?? "";
   const subtitleValue = searchParams.get("subtitle");
-  const subtitle: SubtitleFilter = subtitleValue === "none"
-    || subtitleValue === "system"
-    || subtitleValue === "external"
-    || subtitleValue === "untracked"
-    ? subtitleValue
-    : subtitleValue === "done"
-      ? "system"
-      : "all";
-  const backendValue = searchParams.get("backend");
-  const backend: TranscriptionBackend = backendValue === "whisperjav" ? "whisperjav" : "hybrid";
-  const folderSortValue = searchParams.get("folder_sort");
-  const folderSort: FolderSort = folderSortValue === "modified_desc" || folderSortValue === "modified_asc"
-    ? folderSortValue
-    : "name";
-  const fileSortValue = searchParams.get("file_sort");
-  const fileSort: FileSort = fileSortValue === "created_desc"
-    || fileSortValue === "modified_desc"
-    || fileSortValue === "nfo_title"
-    || fileSortValue === "nfo_release_desc"
-    ? fileSortValue
+  const subtitle = filterKey(subtitleFilters, subtitleValue === "done" ? "system" : subtitleValue);
+  const stage = filterKey(stageFilters, searchParams.get("stage"));
+  const [backend, setBackend] = useState<TranscriptionBackend>(() => (
+    searchParams.get("backend") === "whisperjav" ? "whisperjav" : "hybrid"
+  ));
+  const sortValue = searchParams.get("sort")
+    ?? searchParams.get("file_sort")
+    ?? searchParams.get("folder_sort");
+  const mediaSort: MediaSort = sortValue === "created_desc"
+    || sortValue === "modified_desc"
+    || sortValue === "modified_asc"
+    || sortValue === "nfo_title"
+    || sortValue === "nfo_release_desc"
+    ? sortValue
     : "filename";
+  const folderSort: FolderSort = mediaSort === "modified_desc" || mediaSort === "modified_asc"
+    ? mediaSort
+    : "name";
+  const fileSort: MediaSort = mediaSort;
   const folderPageValue = Number(searchParams.get("folder_page") ?? "1");
   const folderPage = Number.isSafeInteger(folderPageValue) && folderPageValue > 0
     ? folderPageValue
@@ -76,7 +153,7 @@ export default function MediaPage() {
     { push = false }: { push?: boolean } = {},
   ) => {
     const params = new URLSearchParams(searchParams.toString());
-    const resetsFolderPage = ["folder", "q", "folder_sort"].some((key) => (
+    const resetsFolderPage = ["folder", "q", "sort", "folder_sort", "file_sort"].some((key) => (
       Object.prototype.hasOwnProperty.call(changes, key)
     ));
     if (
@@ -97,6 +174,16 @@ export default function MediaPage() {
     setNotice(null);
   };
 
+  const changeBackend = (nextBackend: TranscriptionBackend) => {
+    const params = new URLSearchParams(window.location.search);
+    if (nextBackend === "whisperjav") params.set("backend", nextBackend);
+    else params.delete("backend");
+    const suffix = params.toString();
+    window.history.replaceState(null, "", suffix ? `/media?${suffix}` : "/media");
+    setBackend(nextBackend);
+    setNotice(null);
+  };
+
   const fetcher = useCallback(
     () => api.media({
       folder,
@@ -109,45 +196,53 @@ export default function MediaPage() {
     [fileSort, folder, folderOffset, folderSort, query],
   );
   const { data, status, error, updatedAt, refreshing, refresh } = useLiveQuery(fetcher, MEDIA_INTERVAL_MS);
+  const transcribers = useLiveQuery(useCallback(() => api.transcribers(), []), MEDIA_INTERVAL_MS);
+  const readyBackends = useMemo(() => {
+    const available = new Set<TranscriptionBackend>();
+    for (const transcriber of transcribers.data?.items ?? []) {
+      if (!transcriber.enabled || transcriber.status !== "ready") continue;
+      for (const [name, detail] of Object.entries(transcriber.backends ?? {})) {
+        if ((name === "hybrid" || name === "whisperjav") && detail.status === "ready") {
+          available.add(name);
+        }
+      }
+    }
+    return available;
+  }, [transcribers.data?.items]);
+  const backendCapabilitiesPending = (transcribers.data?.items ?? []).some(
+    (transcriber) => transcriber.enabled
+      && (transcriber.status === "unknown"
+        || transcriber.status === "checking"
+        || (transcriber.status === "ready" && transcriber.backends === null)),
+  );
+  const backendAvailabilityKnown = transcribers.status === "ok" && !backendCapabilitiesPending;
+  const backendAvailable = !backendAvailabilityKnown || readyBackends.has(backend);
+  const unavailableBackendMessage = backend === "whisperjav"
+    ? "현재 연결된 전사 런타임에서 WhisperJAV를 사용할 수 없습니다."
+    : "현재 연결된 전사 런타임에서 Hybrid를 사용할 수 없습니다.";
 
-  const files = useMemo(() => {
-    const list = data?.files ?? [];
-    if (subtitle === "none") {
-      return list.filter(
-        (file) => !file.has_system_subtitle
-          && !file.has_external_subtitle
-          && !file.has_untracked_subtitle,
-      );
-    }
-    if (subtitle === "system") {
-      return list.filter((file) => file.has_system_subtitle);
-    }
-    if (subtitle === "external") {
-      return list.filter((file) => file.has_external_subtitle);
-    }
-    if (subtitle === "untracked") {
-      return list.filter((file) => file.has_untracked_subtitle);
-    }
-    return list;
-  }, [data, subtitle]);
-  const hasNfoTitles = files.some((file) => Boolean(file.nfo_title));
-  const hasNfoReleaseDates = files.some((file) => Boolean(file.nfo_release_date));
+  const files = useMemo(() => (data?.files ?? []).flatMap((file) => {
+    const parts = matchingParts(file, stage, subtitle);
+    return parts.length ? [{ file, parts }] : [];
+  }), [data, stage, subtitle]);
+  const hasNfoTitles = data?.files.some((file) => Boolean(file.nfo_title));
+  const hasNfoReleaseDates = data?.files.some((file) => Boolean(file.nfo_release_date));
 
   useEffect(() => {
     if (!data) return;
-    const unavailable = (fileSort === "nfo_title" && !hasNfoTitles)
-      || (fileSort === "nfo_release_desc" && !hasNfoReleaseDates);
+    const unavailable = (mediaSort === "nfo_title" && !hasNfoTitles)
+      || (mediaSort === "nfo_release_desc" && !hasNfoReleaseDates);
     if (!unavailable) return;
     const params = new URLSearchParams(searchParams.toString());
+    params.delete("sort");
     params.delete("file_sort");
+    params.delete("folder_sort");
     const suffix = params.toString();
     router.replace(suffix ? `/media?${suffix}` : "/media", { scroll: false });
-  }, [data, fileSort, hasNfoReleaseDates, hasNfoTitles, router, searchParams]);
+  }, [data, hasNfoReleaseDates, hasNfoTitles, mediaSort, router, searchParams]);
 
-  const selectedFiles = useMemo(
-    () => files.filter((file) => selected.has(file.path)),
-    [files, selected],
-  );
+  const visiblePaths = files.flatMap(({ parts }) => parts.map((part) => part.path));
+  const selectedPaths = visiblePaths.filter((path) => selected.has(path));
 
   const folders = useMemo(() => {
     return data?.folders ?? [];
@@ -164,28 +259,34 @@ export default function MediaPage() {
     router.replace(suffix ? `/media?${suffix}` : "/media", { scroll: false });
   }, [data, folderPage, folderPageCount, router, searchParams]);
 
-  const toggle = (path: string) => {
+  const toggle = (parts: MediaPart[]) => {
     setSelected((current) => {
       const next = new Set(current);
-      if (next.has(path)) next.delete(path);
-      else next.add(path);
+      const remove = parts.every((part) => current.has(part.path));
+      for (const { path } of parts) {
+        if (remove) next.delete(path);
+        else next.add(path);
+      }
       return next;
     });
   };
 
   const start = async () => {
-    const rels = selectedFiles.flatMap((file) => file.paths ?? [file.path]);
-    if (!rels.length) return;
+    if (!selectedPaths.length) return;
+    if (!backendAvailable) {
+      setActionError(unavailableBackendMessage);
+      return;
+    }
     setBusy(true);
     setActionError(null);
     setNotice(null);
     try {
-      await api.createJobs({
-        source_rels: rels,
+      const { created, skipped } = await api.createJobs({
+        source_rels: selectedPaths,
         operation: "transcribe",
         options: { backend },
       });
-      setNotice(`${rels.length}건의 전사 작업을 시작했습니다.`);
+      setNotice(`전사 ${created}건을 등록했습니다.${skipped ? ` 기존 작업·자막 ${skipped}건은 제외했습니다.` : ""}`);
       setSelected(new Set());
       await refresh();
     } catch (reason) {
@@ -214,10 +315,7 @@ export default function MediaPage() {
         detail={busy ? "선택한 파일을 작업 목록에 등록하고 있습니다." : "폴더의 파일과 메타데이터를 확인하고 있습니다. 잠시만 기다려 주세요."}
       />
       <header className="topbar">
-        <div className="page-title">
-          <h1>미디어</h1>
-          <p>원본을 찾고 독립된 전사 작업 또는 전사 비교를 시작합니다.</p>
-        </div>
+        <h1>미디어</h1>
         <span className="topbar-spacer" />
         <Freshness status={status} updatedAt={updatedAt} error={error} refreshing={refreshing} />
         <button type="button" className="btn sec" disabled={refreshing} onClick={() => void refresh()}>
@@ -227,29 +325,7 @@ export default function MediaPage() {
       </header>
 
       <div className="content">
-        <section className="card explore-card" aria-labelledby="media-search-title">
-          <div className="card-head">
-            <h2 id="media-search-title">미디어 탐색</h2>
-            <div className="seg" role="group" aria-label="자막 상태 필터">
-              {([
-                ["all", "전체"],
-                ["none", "자막 없음"],
-                ["system", "시스템 자막"],
-                ["external", "외부 자막"],
-                ["untracked", "출처 미확인"],
-              ] as [SubtitleFilter, string][]).map(([key, label]) => (
-                <button
-                  key={key}
-                  type="button"
-                  aria-pressed={subtitle === key}
-                  className={subtitle === key ? "on" : undefined}
-                  onClick={() => updateLocation({ subtitle: key === "all" ? null : key })}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          </div>
+        <section className="card explore-card" aria-label="미디어 탐색">
           <div className="card-body search-panel">
             <form className="media-search-form" onSubmit={(event) => {
               event.preventDefault();
@@ -257,11 +333,26 @@ export default function MediaPage() {
               updateLocation({ q: String(form.get("q") ?? "").trim() || null });
             }}>
               <label className="f media-search">
-                <span className="lb">제목 · 파일명 · 배우</span>
-                <input key={query} name="q" type="search" className="ctl" defaultValue={query} placeholder="검색어를 입력하세요" />
+                <input key={query} name="q" type="search" className="ctl" defaultValue={query} aria-label="제목, 파일명, 배우 검색" placeholder="제목, 파일명, 배우 검색" />
               </label>
               <button type="submit" className="btn sec"><Icon name="search" size={14} />검색</button>
             </form>
+            <div className="btns">
+              <label className="compact-field">
+                <span>현재 작업 단계</span>
+                <select className="ctl" value={stage}
+                  onChange={(event) => updateLocation({ stage: event.target.value === "all" ? null : event.target.value })}>
+                  {Object.entries(stageFilters).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </label>
+              <label className="compact-field">
+                <span>자막 상태</span>
+                <select className="ctl" value={subtitle}
+                  onChange={(event) => updateLocation({ subtitle: event.target.value === "all" ? null : event.target.value })}>
+                  {Object.entries(subtitleFilters).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
+                </select>
+              </label>
+            </div>
             <nav className="breadcrumbs" aria-label="현재 폴더 경로">
               {(data?.breadcrumbs ?? []).map((crumb) => (
                 <button
@@ -286,20 +377,6 @@ export default function MediaPage() {
                   {folders.length}개 표시 · 전체 {folderTotal}개
                 </span>
               </div>
-              <label className="compact-field folder-sort-control">
-                <span>정렬</span>
-                <select
-                  className="ctl"
-                  value={folderSort}
-                  onChange={(event) => updateLocation({
-                    folder_sort: event.target.value === "name" ? null : event.target.value,
-                  })}
-                >
-                  <option value="name">이름순</option>
-                  <option value="modified_desc">수정일 최신순</option>
-                  <option value="modified_asc">수정일 오래된순</option>
-                </select>
-              </label>
             </div>
             <div className="card-body folder-grid">
               {folders.map((item: MediaFolder) => (
@@ -332,57 +409,75 @@ export default function MediaPage() {
           <div className="card-head file-toolbar">
             <div>
               <h2 id="files-title">파일</h2>
-              <span className="sub m" title={`${files.length}개 표시`}>{files.length}개 표시</span>
+              <span className="sub m">{files.length} / {data?.files.length ?? 0}개</span>
             </div>
             <div className="btns">
+              <div className="seg" role="group" aria-label="파일 보기 방식">
+                <button type="button" className={view === "list" ? "on" : ""} aria-pressed={view === "list"} onClick={() => setView("list")}>목록</button>
+                <button type="button" className={view === "grid" ? "on" : ""} aria-pressed={view === "grid"} onClick={() => setView("grid")}>포스터</button>
+              </div>
               <label className="compact-field">
                 <span>정렬</span>
                 <select
                   className="ctl"
-                  value={fileSort}
+                  value={mediaSort}
                   onChange={(event) => updateLocation({
-                    file_sort: event.target.value === "filename" ? null : event.target.value,
+                    sort: event.target.value === "filename" ? null : event.target.value,
+                    file_sort: null,
+                    folder_sort: null,
                   })}
                 >
-                  <option value="created_desc">미디어 생성일 최신순</option>
-                  <option value="modified_desc">미디어 수정일 최신순</option>
+                  <option value="filename">이름순</option>
+                  <option value="created_desc">파일 생성일 최신순</option>
+                  <option value="modified_desc">수정일 최신순</option>
+                  <option value="modified_asc">수정일 오래된순</option>
                   {hasNfoTitles ? <option value="nfo_title">NFO 제목순</option> : null}
-                  <option value="filename">파일명순</option>
                   {hasNfoReleaseDates ? <option value="nfo_release_desc">NFO 출시일 최신순</option> : null}
                 </select>
               </label>
               <label className="compact-field">
                 <span>전사 모델</span>
-                <select className="ctl" value={backend} onChange={(event) => updateLocation({ backend: event.target.value === "hybrid" ? null : event.target.value })}>
-                  <option value="whisperjav">WhisperJAV</option>
-                  <option value="hybrid">Hybrid</option>
+                <select
+                  className="ctl"
+                  value={backend}
+                  onChange={(event) => {
+                    changeBackend(event.target.value === "whisperjav" ? "whisperjav" : "hybrid");
+                  }}
+                >
+                  <option value="whisperjav" disabled={backendAvailabilityKnown && !readyBackends.has("whisperjav")}>
+                    WhisperJAV{backendAvailabilityKnown && !readyBackends.has("whisperjav") ? " (사용 불가)" : ""}
+                  </option>
+                  <option value="hybrid" disabled={backendAvailabilityKnown && !readyBackends.has("hybrid")}>
+                    Hybrid{backendAvailabilityKnown && !readyBackends.has("hybrid") ? " (사용 불가)" : ""}
+                  </option>
                 </select>
               </label>
-              <button type="button" className="btn sec" onClick={() => setSelected(new Set(files.map((file) => file.path)))} disabled={!files.length}>
+              <button type="button" className="btn sec" onClick={() => setSelected(new Set(visiblePaths))} disabled={!files.length}>
                 전체 선택
               </button>
-              <button type="button" className="btn sec" onClick={() => setSelected(new Set())} disabled={!selectedFiles.length}>
+              <button type="button" className="btn sec" onClick={() => setSelected(new Set())} disabled={!selectedPaths.length}>
                 선택 해제
               </button>
-              <button type="button" className="btn" disabled={!selectedFiles.length || busy} onClick={() => void start()}>
+              <button type="button" className="btn" disabled={!selectedPaths.length || busy || !backendAvailable} onClick={() => void start()}>
                 <Icon name="play" size={14} />
-                {busy ? "요청 중" : `선택 ${selectedFiles.length}건 시작`}
+                {busy ? "요청 중" : `${selectedPaths.length}건 전사 시작`}
               </button>
             </div>
           </div>
           <div className="card-body">
+            {!backendAvailable ? <p className="notice error" role="status">{unavailableBackendMessage}</p> : null}
             {notice ? <p className="notice success" role="status">{notice} <Link href="/jobs">작업 목록 보기</Link></p> : null}
             {actionError ? <p className="notice error" role="alert">{actionError}</p> : null}
             {files.length === 0 ? (
               <div className="empty-state">
                 <Icon name="folder" size={24} />
                 <strong>표시할 파일이 없습니다</strong>
-                <span>검색어나 자막 상태 필터를 변경해 보세요.</span>
+                <span>검색어나 작업 단계, 자막 상태 필터를 변경해 보세요.</span>
               </div>
             ) : (
-              <div className="board">
-                {files.map((file: MediaFile) => {
-                  const on = selected.has(file.path);
+              <div className={view === "grid" ? "board" : "media-list"}>
+                {files.map(({ file, parts }) => {
+                  const on = parts.every((part) => selected.has(part.path));
                   const title = file.title || file.name;
                   return (
                     <article
@@ -394,8 +489,9 @@ export default function MediaPage() {
                         className="media-card-selection"
                         aria-pressed={on}
                         aria-label={`${title} 작업 선택`}
-                        onClick={() => toggle(file.path)}
+                        onClick={() => toggle(parts)}
                       >
+                        {view === "list" && <span className={on ? "cb on" : "cb"} aria-hidden>{on && <Icon name="check" size={12} />}</span>}
                         <span className="pf">
                           {file.poster_path ? (
                             // eslint-disable-next-line @next/next/no-img-element
@@ -417,38 +513,9 @@ export default function MediaPage() {
                           </span>
                         </span>
                       </button>
-                      <span className="ma media-subtitle-status">
-                        {file.has_system_subtitle && file.latest_subtitle_job_id ? (
-                          <Link
-                            className="b ok subtitle-job-link"
-                            href={`/jobs/${encodeURIComponent(file.latest_subtitle_job_id)}`}
-                            prefetch={false}
-                            aria-label={`${title}의 최근 시스템 자막 작업 상세 보기`}
-                          >
-                            시스템 자막
-                          </Link>
-                        ) : null}
-                        {file.has_external_subtitle ? (
-                          <span
-                            className="b line"
-                            title={file.external_subtitle_formats.length
-                              ? `외부 자막 형식: ${file.external_subtitle_formats.join(", ").toUpperCase()}`
-                              : "외부 자막 파일"}
-                          >
-                            외부 자막
-                          </span>
-                        ) : null}
-                        {file.has_untracked_subtitle ? (
-                          <span className="b hold" title="자막 파일은 있지만 생성 작업 기록이 없습니다">
-                            출처 미확인 자막
-                          </span>
-                        ) : null}
-                        {!file.has_system_subtitle
-                          && !file.has_external_subtitle
-                          && !file.has_untracked_subtitle ? (
-                          <span className="b">미처리</span>
-                        ) : null}
-                      </span>
+                      {file.parts ? (
+                        <MultipartStatus parts={parts} total={file.parts.length} />
+                      ) : <PartStatus part={file} />}
                     </article>
                   );
                 })}

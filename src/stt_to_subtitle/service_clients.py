@@ -5,9 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 import time
 from typing import Any, ContextManager
@@ -16,6 +18,7 @@ from urllib.parse import quote
 import requests
 
 from .contracts import validate_transcript, validate_translation_items
+from .external_models import EXTERNAL_MODEL_DEFAULT_URLS
 from .transcription_progress import parse_stage_progress
 from .translation_prompt import KOREAN_JAV_DRAFT_PROMPT
 
@@ -930,11 +933,84 @@ def list_openai_compatible_models(
     return sorted(model_ids, key=str.casefold)
 
 
-EXTERNAL_MODEL_DEFAULT_URLS = {
-    "openrouter": "https://openrouter.ai/api/v1",
-    "bedrock": "",
-    "nvidia_build": "https://integrate.api.nvidia.com/v1",
-}
+def _venice_completion_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    adapted = dict(payload)
+    adapted.pop("reasoning_effort", None)
+    adapted["venice_parameters"] = {
+        "include_venice_system_prompt": False,
+        "strip_thinking_response": True,
+    }
+    return adapted
+
+
+def _venice_models(client: RetryingJSONClient) -> list[str]:
+    root = EXTERNAL_MODEL_DEFAULT_URLS["venice"]
+
+    def get_data(path: str, operation: str, **kwargs: Any) -> Any:
+        response = client.request(
+            "GET", f"{root}/{path}", headers=client.headers,
+            metric_operation=operation, **kwargs,
+        )
+        try:
+            if response.status_code != 200:
+                label = "API 키 점검" if operation == "authentication" else "모델 조회"
+                raise ExternalServiceError(f"Venice {label} 실패 (HTTP {response.status_code})")
+            return response.json()["data"]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ExternalServiceError("Venice API의 응답 형식이 올바르지 않습니다.") from error
+        finally:
+            response.close()
+
+    # The catalog alone does not establish that this key can run inference.
+    access = get_data("api_keys/rate_limits", "authentication")
+    if not isinstance(access, Mapping) or access.get("accessPermitted") is not True:
+        raise ExternalServiceError("Venice API 이용 권한과 키 상태를 확인하세요.")
+    models = get_data("models", "models", params={"type": "text"})
+    if not isinstance(models, list):
+        raise ExternalServiceError("Venice 모델 목록 형식이 올바르지 않습니다.")
+    supported = set()
+    for model in models:
+        if not isinstance(model, Mapping) or model.get("type") != "text":
+            continue
+        spec = model.get("model_spec")
+        capabilities = spec.get("capabilities") if isinstance(spec, Mapping) else None
+        if (
+            not isinstance(capabilities, Mapping)
+            or capabilities.get("supportsResponseSchema") is not True
+            or capabilities.get("supportsE2EE") is True
+        ):
+            continue
+        model_id = model.get("id")
+        if isinstance(model_id, str) and model_id.strip():
+            supported.add(model_id.strip())
+    return sorted(supported, key=str.casefold)
+
+
+def _openrouter_completion_payload(
+    payload: Mapping[str, Any], model: str,
+    *, upstream_provider: str | None = None, session_id: str | None = None,
+    zdr: bool = False,
+) -> dict[str, Any]:
+    """Preserve native system instructions and require structured-output routing."""
+    adapted = dict(payload)
+    adapted["model"] = model
+    adapted["provider"] = {"require_parameters": True}
+    if zdr:
+        adapted["provider"]["zdr"] = True
+    if upstream_provider:
+        adapted["provider"].update({
+            "only": [upstream_provider], "allow_fallbacks": False,
+        })
+    if session_id:
+        adapted["session_id"] = session_id
+    # Do not force thinking off on models that require reasoning. Use the
+    # gateway's normalized controls for the four verified model families.
+    adapted.pop("reasoning_effort", None)
+    if model.casefold().startswith((
+        "deepseek/deepseek-v4", "qwen/qwen3.8", "z-ai/glm-5.3", "moonshotai/kimi-k3",
+    )):
+        adapted["reasoning"] = {"effort": "low", "exclude": True}
+    return adapted
 
 
 class ExternalStructuredCompletionClient(RetryingJSONClient):
@@ -949,8 +1025,10 @@ class ExternalStructuredCompletionClient(RetryingJSONClient):
         model: str,
         region: str = "",
         request_observer: RequestObserver | None = None,
+        upstream_provider: str | None = None,
+        zdr: bool = False,
     ) -> None:
-        if provider not in EXTERNAL_MODEL_DEFAULT_URLS:
+        if provider != "bedrock" and provider not in EXTERNAL_MODEL_DEFAULT_URLS:
             raise ValueError("지원하지 않는 외부 모델 제공자입니다.")
         if not credential.strip():
             raise ValueError("외부 모델 credential이 필요합니다.")
@@ -967,12 +1045,14 @@ class ExternalStructuredCompletionClient(RetryingJSONClient):
             request_observer=request_observer,
         )
         self.provider = provider
-        self.base_url = (
-            base_url.strip().rstrip("/")
-            or EXTERNAL_MODEL_DEFAULT_URLS[provider]
-        )
+        self.base_url = EXTERNAL_MODEL_DEFAULT_URLS.get(provider, "")
         self.model = model.strip()
         self.region = normalized_region
+        if (upstream_provider or zdr) and provider != "openrouter":
+            raise ValueError("추론 제공자 고정과 ZDR은 OpenRouter에서만 사용할 수 있습니다.")
+        self.upstream_provider = upstream_provider
+        self.zdr = zdr
+        self.exchange_observer: RequestObserver | None = None
 
     def complete(self, request_payload: Mapping[str, Any]) -> Any:
         """Return the decoded object requested by a JSON-schema completion."""
@@ -986,7 +1066,13 @@ class ExternalStructuredCompletionClient(RetryingJSONClient):
         }
         payload["model"] = self.model
         if self.provider == "openrouter":
-            payload["provider"] = {"require_parameters": True}
+            payload = _openrouter_completion_payload(
+                payload, self.model, upstream_provider=self.upstream_provider, zdr=self.zdr,
+            )
+        elif self.provider == "venice":
+            payload = _venice_completion_payload(payload)
+        if self.exchange_observer is not None:
+            self.exchange_observer({"provider_request": payload})
         response = self.request(
             "POST",
             f"{self.base_url}/chat/completions",
@@ -995,6 +1081,11 @@ class ExternalStructuredCompletionClient(RetryingJSONClient):
             metric_operation="structured_completion",
         )
         try:
+            if self.exchange_observer is not None:
+                self.exchange_observer({
+                    "http_status": response.status_code,
+                    "raw_response": response.text.replace(self.token, "[redacted]"),
+                })
             if response.status_code != 200:
                 raise ExternalServiceError(
                     f"{self.provider} 구조화 생성 실패: "
@@ -1089,6 +1180,67 @@ class ExternalStructuredCompletionClient(RetryingJSONClient):
             response.close()
 
 
+def list_openrouter_providers(
+    model: str, *, credential: str, request_observer: RequestObserver | None = None,
+) -> list[dict[str, Any]]:
+    """Join endpoint tags with OpenRouter's ZDR preview for this exact model."""
+    parts = model.split("/")
+    if len(parts) != 2 or any(part in {"", ".", ".."} for part in parts):
+        raise ValueError("제공 업체를 조회할 OpenRouter 모델 ID를 확인하세요.")
+    client = RetryingJSONClient(
+        token=credential, read_timeout=15.0, attempts=1,
+        service_name="external_model_openrouter", request_observer=request_observer,
+    )
+
+    def fetch(path: str, operation: str) -> list[Mapping[str, Any]]:
+        response = client.request(
+            "GET", f"{EXTERNAL_MODEL_DEFAULT_URLS['openrouter']}/{path}",
+            headers=client.headers, metric_operation=operation,
+        )
+        try:
+            if response.status_code != 200:
+                raise ExternalServiceError(
+                    f"OpenRouter 제공 업체 조회 실패 (HTTP {response.status_code})"
+                )
+            data = response.json()["data"]
+            items = data["endpoints"] if operation == "providers" else data
+            if not isinstance(items, list):
+                raise ValueError("expected endpoint list")
+            return [item for item in items if isinstance(item, Mapping)]
+        except (KeyError, TypeError, ValueError) as error:
+            raise ExternalServiceError("OpenRouter 제공 업체 목록 형식이 올바르지 않습니다.") from error
+        finally:
+            response.close()
+
+    model_path = "/".join(quote(part, safe=":") for part in parts)
+    endpoints = fetch(f"models/{model_path}/endpoints", "providers")
+    try:
+        preview = {
+            item["tag"]: item.get("safety_retention") is True
+            for item in fetch("endpoints/zdr", "zdr_endpoints")
+            if item.get("model_id") == model and isinstance(item.get("tag"), str)
+        }
+    except ExternalServiceError:
+        # Metadata is advisory. The gateway still enforces provider.zdr.
+        preview = None
+
+    providers: dict[str, dict[str, Any]] = {}
+    for endpoint in endpoints:
+        tag = endpoint.get("tag")
+        if not isinstance(tag, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._/-]{0,127}", tag):
+            continue
+        parameters = endpoint.get("supported_parameters")
+        if isinstance(parameters, list) and "structured_outputs" not in parameters:
+            continue
+        providers[tag] = {
+            "tag": tag,
+            "name": str(endpoint.get("provider_name") or tag),
+            "zdr": tag in preview if preview is not None else None,
+            "safety_retention": bool(preview and preview.get(tag)),
+        }
+    return sorted(providers.values(), key=lambda row: (row["name"].casefold(), row["tag"]))
+
+
 def list_external_models(
     *,
     provider: str,
@@ -1099,7 +1251,7 @@ def list_external_models(
 ) -> list[str]:
     """Authenticate an external model profile and return usable model IDs."""
 
-    if provider not in EXTERNAL_MODEL_DEFAULT_URLS:
+    if provider != "bedrock" and provider not in EXTERNAL_MODEL_DEFAULT_URLS:
         raise ValueError("지원하지 않는 외부 모델 제공자입니다.")
     if not credential.strip():
         raise ValueError("API 키 또는 credential을 입력하세요.")
@@ -1130,16 +1282,8 @@ def list_external_models(
             attempts=1,
             request_observer=request_observer,
         )
-    if provider == "nvidia_build":
-        root = base_url.strip().rstrip("/") or (
-            EXTERNAL_MODEL_DEFAULT_URLS[provider]
-        )
-        return list_openai_compatible_models(
-            root,
-            credential,
-            attempts=1,
-            request_observer=request_observer,
-        )
+    if provider == "venice":
+        return _venice_models(client)
 
     normalized_region = region.strip().lower()
     if not normalized_region:
@@ -1438,12 +1582,18 @@ class OpenAICompatibleClient(RetryingJSONClient):
         *,
         max_segments: int = 30,
         max_characters: int = 6000,
+        max_output_tokens: int = 4096,
         attempts: int = 3,
         request_limiter: RequestConcurrencyLimiter | None = None,
         request_observer: RequestObserver | None = None,
         completion_request: (
             Callable[[str, str, Mapping[str, Any]], requests.Response] | None
         ) = None,
+        provider: str = "openai_compatible",
+        upstream_provider: str | None = None,
+        zdr: bool = False,
+        session_id: str | None = None,
+        completion_observer: RequestObserver | None = None,
     ) -> None:
         super().__init__(
             token=token,
@@ -1457,9 +1607,17 @@ class OpenAICompatibleClient(RetryingJSONClient):
             raise ValueError("OpenAI-compatible model name is required")
         self.base_url = base_url.rstrip("/")
         self.model = model.strip()
+        self.provider = provider
+        self.upstream_provider = upstream_provider
+        self.zdr = zdr
+        self.session_id = session_id
+        self.completion_observer = completion_observer
         self.completion_request = completion_request
         self.max_segments = max_segments
         self.max_characters = max_characters
+        if max_output_tokens < 1:
+            raise ValueError("translation output token limit must be positive")
+        self.max_output_tokens = max_output_tokens
         self.translation_execution_mode = "live"
 
     def translate(
@@ -1483,6 +1641,7 @@ class OpenAICompatibleClient(RetryingJSONClient):
         ) = None,
         on_progress: Callable[[int, int], None] | None = None,
         should_pause: Callable[[], bool] | None = None,
+        should_defer: Callable[[], bool] | None = None,
         on_review_warning: Callable[[str], None] | None = None,
         max_workers: int = 1,
         execution_mode: str = "live",
@@ -1599,6 +1758,8 @@ class OpenAICompatibleClient(RetryingJSONClient):
                         on_batch_failed(batch_index, segment_ids, str(error))
                     raise
                 accept_batch(batch_index, *result)
+                if should_defer is not None and should_defer():
+                    raise TranslationDeferred("번역 서버 용량 변경으로 대기합니다.")
                 if should_pause is not None and should_pause():
                     raise TranslationPaused(
                         "translation paused after checkpoint"
@@ -1618,6 +1779,7 @@ class OpenAICompatibleClient(RetryingJSONClient):
                 on_batch_started=on_batch_started,
                 on_batch_failed=on_batch_failed,
                 should_pause=should_pause,
+                should_defer=should_defer,
             )
 
         result = [
@@ -1645,6 +1807,7 @@ class OpenAICompatibleClient(RetryingJSONClient):
         on_batch_started: Callable[[int, list[str]], None] | None,
         on_batch_failed: Callable[[int, list[str], str], None] | None,
         should_pause: Callable[[], bool] | None,
+        should_defer: Callable[[], bool] | None,
     ) -> None:
         worker_count = min(max_workers, len(batches))
         executor = ThreadPoolExecutor(
@@ -1658,6 +1821,7 @@ class OpenAICompatibleClient(RetryingJSONClient):
         ] = {}
         first_error: BaseException | None = None
         pause_requested = False
+        defer_requested = False
 
         def fill_available_slots() -> None:
             nonlocal next_batch
@@ -1715,17 +1879,28 @@ class OpenAICompatibleClient(RetryingJSONClient):
                 if (
                     first_error is None
                     and not pause_requested
+                    and not defer_requested
+                    and should_defer is not None
+                    and should_defer()
+                ):
+                    defer_requested = True
+                if (
+                    first_error is None
+                    and not pause_requested
+                    and not defer_requested
                     and should_pause is not None
                     and should_pause()
                 ):
                     pause_requested = True
-                if first_error is None and not pause_requested:
+                if first_error is None and not pause_requested and not defer_requested:
                     fill_available_slots()
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
 
         if first_error is not None:
             raise first_error
+        if defer_requested:
+            raise TranslationDeferred("번역 서버 용량 변경으로 대기합니다.")
         if pause_requested:
             raise TranslationPaused("translation paused after checkpoint")
 
@@ -2077,7 +2252,7 @@ class OpenAICompatibleClient(RetryingJSONClient):
         request_payload = {
             "model": self.model,
             "temperature": 0,
-            "max_tokens": 4096,
+            "max_tokens": self.max_output_tokens,
             # Translation needs the schema-constrained answer, not a hidden
             # reasoning trace. Thinking models can otherwise exhaust their
             # context window before emitting message.content.
@@ -2102,6 +2277,14 @@ class OpenAICompatibleClient(RetryingJSONClient):
             },
         }
         stage = "review" if "review" in schema_name else "draft"
+        if self.provider == "openrouter":
+            request_payload = _openrouter_completion_payload(
+                request_payload, self.model,
+                upstream_provider=self.upstream_provider, session_id=self.session_id,
+                zdr=self.zdr,
+            )
+        elif self.provider == "venice":
+            request_payload = _venice_completion_payload(request_payload)
         if self.completion_request is not None:
             response = self.completion_request(
                 stage,
@@ -2115,6 +2298,7 @@ class OpenAICompatibleClient(RetryingJSONClient):
                 headers={
                     **self.headers,
                     "Content-Type": "application/json",
+                    **({"X-OpenRouter-Metadata": "enabled"} if self.provider == "openrouter" else {}),
                 },
                 json=request_payload,
                 metric_operation=(
@@ -2127,7 +2311,8 @@ class OpenAICompatibleClient(RetryingJSONClient):
                 f"HTTP {response.status_code}: {_safe_error(response)}"
             )
         try:
-            choice = response.json()["choices"][0]
+            response_payload = response.json()
+            choice = response_payload["choices"][0]
             content = choice["message"]["content"]
             if str(choice.get("finish_reason", "")).strip().lower() == "length":
                 raise TranslationResponseFormatError(
@@ -2142,7 +2327,30 @@ class OpenAICompatibleClient(RetryingJSONClient):
                 f"OpenAI-compatible {error_label} server returned invalid "
                 "structured translation JSON"
             ) from error
-        return normalize_translation_response(translations, expected_ids)
+        normalized = normalize_translation_response(translations, expected_ids)
+        if self.provider == "openrouter" and self.completion_observer is not None:
+            metadata = response_payload.get("openrouter_metadata") or {}
+            selected = [
+                item for item in metadata.get("endpoints", {}).get("available", [])
+                if item.get("selected")
+            ]
+            usage = response_payload.get("usage") or {}
+            self.completion_observer({
+                "request_id": response_payload.get("id"),
+                "requested_model": self.model,
+                "response_model": response_payload.get("model"),
+                "upstream_provider": response_payload.get("provider") or (
+                    selected[0].get("provider") if selected else None
+                ),
+                "pinned_provider": self.upstream_provider,
+                "zdr": self.zdr,
+                "session_id": self.session_id,
+                "guideline_role": "system",
+                "guideline_sha256": hashlib.sha256(system_prompt.encode("utf-8")).hexdigest(),
+                "target_segment_count": len(expected_ids),
+                "cached_tokens": (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0),
+            })
+        return normalized
 
 
 class ExternalBedrockReviewClient(OpenAICompatibleClient):
@@ -2156,6 +2364,7 @@ class ExternalBedrockReviewClient(OpenAICompatibleClient):
         *,
         max_segments: int = 30,
         max_characters: int = 6000,
+        max_output_tokens: int = 4096,
         request_observer: RequestObserver | None = None,
     ) -> None:
         super().__init__(
@@ -2164,6 +2373,7 @@ class ExternalBedrockReviewClient(OpenAICompatibleClient):
             model,
             max_segments=max_segments,
             max_characters=max_characters,
+            max_output_tokens=max_output_tokens,
             attempts=1,
             request_observer=request_observer,
         )
@@ -2223,7 +2433,7 @@ class ExternalBedrockReviewClient(OpenAICompatibleClient):
                         ],
                     }
                 ],
-                "inferenceConfig": {"temperature": 0, "maxTokens": 4096},
+                "inferenceConfig": {"temperature": 0, "maxTokens": self.max_output_tokens},
                 "outputConfig": {
                     "textFormat": {
                         "type": "json_schema",
@@ -2264,7 +2474,7 @@ class ExternalBedrockReviewClient(OpenAICompatibleClient):
         return normalize_translation_response(translations, expected_ids)
 
 
-def external_review_client(
+def external_translation_client(
     *,
     provider: str,
     base_url: str,
@@ -2273,9 +2483,17 @@ def external_review_client(
     region: str,
     max_segments: int,
     max_characters: int,
+    max_output_tokens: int = 4096,
     request_observer: RequestObserver | None = None,
+    upstream_provider: str | None = None,
+    zdr: bool = False,
+    session_id: str | None = None,
+    completion_observer: RequestObserver | None = None,
 ) -> OpenAICompatibleClient:
     """Build the selected external model client without exposing credentials."""
+
+    if (upstream_provider or zdr) and provider != "openrouter":
+        raise ValueError("추론 제공자 고정과 ZDR은 OpenRouter에서만 사용할 수 있습니다.")
 
     if provider == "bedrock":
         return ExternalBedrockReviewClient(
@@ -2284,24 +2502,25 @@ def external_review_client(
             region,
             max_segments=max_segments,
             max_characters=max_characters,
+            max_output_tokens=max_output_tokens,
             request_observer=request_observer,
         )
-    if provider not in {"openrouter", "nvidia_build"}:
+    if provider not in EXTERNAL_MODEL_DEFAULT_URLS:
         raise ValueError("지원하지 않는 외부 모델 제공자입니다.")
-    root = (
-        EXTERNAL_MODEL_DEFAULT_URLS[provider]
-        if provider == "openrouter"
-        else base_url.strip().rstrip("/")
-        or EXTERNAL_MODEL_DEFAULT_URLS[provider]
-    )
     client = OpenAICompatibleClient(
-        root,
+        EXTERNAL_MODEL_DEFAULT_URLS[provider],
         credential,
         model,
         max_segments=max_segments,
         max_characters=max_characters,
+        max_output_tokens=max_output_tokens,
         attempts=1,
         request_observer=request_observer,
+        provider=provider,
+        upstream_provider=upstream_provider,
+        zdr=zdr,
+        session_id=session_id,
+        completion_observer=completion_observer,
     )
     client.service_name = f"external_model_{provider}"
     return client

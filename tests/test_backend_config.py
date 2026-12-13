@@ -457,6 +457,28 @@ class MediaLibraryTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "metadata"):
                 library.browse("show/.actors")
 
+    def test_excludes_timestamped_subtitle_backup_directories(self) -> None:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            show = root / "show"
+            backup = show / ".subtitle-backup-20260830T144422+0900"
+            backup.mkdir(parents=True)
+            (show / "movie.mkv").write_bytes(b"media")
+            (backup / "movie.ko.srt").write_text("backup", encoding="utf-8")
+
+            library = MediaLibrary(root)
+            view = library.browse("show")
+
+            self.assertEqual(view["folders"], [])
+            self.assertEqual(
+                [file["name"] for file in view["files"]],
+                ["movie.mkv"],
+            )
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                library.browse(
+                    "show/.subtitle-backup-20260830T144422+0900"
+                )
+
     def test_hides_trailer_mp4_files_from_listing(self) -> None:
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -910,6 +932,68 @@ class BackendSettingsTests(unittest.TestCase):
         ):
             settings.validate()
 
+    def test_reads_backend_ollama_vram_guard_settings(self) -> None:
+        with patch.dict(
+            os.environ,
+            {
+                "OLLAMA_VRAM_GUARD_BASE_URL": "http://ollama.test:11434/",
+                "OLLAMA_VRAM_GUARD_TARGET_MODEL": "gemma:test",
+                "OLLAMA_VRAM_GUARD_DRAIN_TIMEOUT_SECONDS": "45",
+                "OLLAMA_VRAM_GUARD_POLL_INTERVAL_SECONDS": "0.5",
+                "OLLAMA_VRAM_GUARD_REQUEST_TIMEOUT_SECONDS": "4",
+            },
+            clear=True,
+        ):
+            settings = BackendSettings.from_env()
+
+        settings.validate()
+        guard = settings.ollama_vram_guard_settings
+        self.assertTrue(guard.enabled)
+        self.assertEqual(guard.base_url, "http://ollama.test:11434")
+        self.assertEqual(guard.target_model, "gemma:test")
+        self.assertEqual(guard.drain_timeout_seconds, 45.0)
+        self.assertEqual(guard.poll_interval_seconds, 0.5)
+        self.assertEqual(guard.request_timeout_seconds, 4.0)
+
+    def test_ollama_vram_guard_is_disabled_by_default(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            settings = BackendSettings.from_env()
+
+        settings.validate()
+        guard = settings.ollama_vram_guard_settings
+        self.assertFalse(guard.enabled)
+        self.assertEqual(guard.target_model, "")
+
+    def test_rejects_enabled_ollama_vram_guard_without_target(self) -> None:
+        settings = BackendSettings(
+            state_dir=Path("/state"),
+            media_root=Path("/media"),
+            stt_base_url="",
+            stt_token="",
+            ollama_vram_guard_base_url="http://ollama.test:11434",
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "OLLAMA_VRAM_GUARD_TARGET_MODEL",
+        ):
+            settings.validate()
+
+    def test_rejects_ollama_vram_guard_url_with_api_path(self) -> None:
+        settings = BackendSettings(
+            state_dir=Path("/state"),
+            media_root=Path("/media"),
+            stt_base_url="",
+            stt_token="",
+            ollama_vram_guard_base_url="http://ollama.test:11434/api",
+        )
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "OLLAMA_VRAM_GUARD_BASE_URL",
+        ):
+            settings.validate()
+
     def test_ignores_legacy_combined_translation_settings(self) -> None:
         with patch.dict(
             os.environ,
@@ -1051,24 +1135,24 @@ class BackendSettingsTests(unittest.TestCase):
         self.assertEqual(normalized.base_url, "https://validator.test/v1")
         self.assertEqual(normalized.model, "paid-model")
 
-    def test_normalizes_openrouter_subtitle_validator_settings(self) -> None:
-        normalized = SubtitleValidatorSettings(
+    def test_rejects_openrouter_subtitle_validator_settings(self) -> None:
+        settings = SubtitleValidatorSettings(
             provider="openrouter",
             base_url="https://ignored.test/v1",
             token="openrouter-key",
             model="anthropic/claude-sonnet",
-        ).normalized()
+        )
 
-        self.assertEqual(normalized.base_url, "https://openrouter.ai/api/v1")
-        self.assertEqual(normalized.region, "")
+        with self.assertRaisesRegex(ValueError, "지원하지 않는"):
+            settings.normalized()
 
-    def test_normalizes_bedrock_subtitle_validator_settings(self) -> None:
-        normalized = SubtitleValidatorSettings(
+    def test_rejects_bedrock_subtitle_validator_settings(self) -> None:
+        settings = SubtitleValidatorSettings(
             provider="bedrock",
             token="bedrock-key",
             model="us.anthropic.claude-sonnet-4-6",
             region=" AP-NORTHEAST-2 ",
-        ).normalized()
+        )
 
-        self.assertEqual(normalized.base_url, "")
-        self.assertEqual(normalized.region, "ap-northeast-2")
+        with self.assertRaisesRegex(ValueError, "지원하지 않는"):
+            settings.normalized()

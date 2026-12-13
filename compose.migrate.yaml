@@ -1,0 +1,50 @@
+services:
+  storage-migrate:
+    profiles: [migrate]
+    build:
+      context: ${WORKSPACE:-.}
+      dockerfile: Dockerfile.backend
+    read_only: true
+    entrypoint:
+      - python
+      - -m
+      - stt_to_subtitle.storage_migration
+      - --source-state
+      - /legacy/state
+      - --source-work
+      - /legacy/work
+      - --source-translation
+      - /legacy/translation
+      - --target-root
+      - /var/lib/stt-data
+      - --audio-root
+      - /audio
+    volumes:
+      - type: bind
+        source: ${BACKEND_STATE_PATH:-/var/lib/homelab/stt-to-subtitle/web-state}
+        target: /legacy/state
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${BACKEND_WORK_PATH:-/data/homelab/work/stt-to-subtitle/web-jobs}
+        target: /legacy/work
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${TRANSLATION_STATE_PATH:-/var/lib/homelab/stt-to-subtitle/translation-state}
+        target: /legacy/translation
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: backend-data
+        target: /var/lib/stt-data
+      - type: bind
+        source: ${TRANSCRIPTION_AUDIO_PATH:-${BACKEND_WORK_PATH:-./audio}}
+        target: /audio
+        bind:
+          create_host_path: false
+    tmpfs:
+      - /tmp:size=256m,mode=1777
